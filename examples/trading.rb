@@ -22,7 +22,8 @@ class Trading
     @may_be_open = false   # a position of this program may exist
     @position_id = nil
     @units = nil           # what this order bought, when that is known
-    @close_sent = false
+    @closing = nil         # the thread that closes the position, once it was started
+    @answered = false      # the close was answered
   end
 
   def run
@@ -78,12 +79,27 @@ class Trading
     tell "protect: #{e.code}. Closing the position."
   end
 
-  # Sent once and never again, also when nobody knows what became of it.
+  # Closes the position and waits until that is done.
   def close
-    return if @close_sent
+    error = start_close.value
+    raise error if error
+  end
 
-    @close_sent = true
-    command = @service.wait_for_result(@units ? @sugar.close(@position_id, @units) : @sugar.close(@position_id))
+  # Sent once and never again, also when nobody knows what became of it. It runs on a thread of its own, so a stop of the program
+  # does not cancel it while it waits behind another trade.
+  def start_close
+    @closing ||= Thread.new do
+      command = @units ? @sugar.close(@position_id, @units) : @sugar.close(@position_id)
+      @answered = true
+      confirm(@service.wait_for_result(command))
+      nil
+    rescue StandardError => e
+      @answered = true
+      e
+    end
+  end
+
+  def confirm(command)
     say("close", command)
     return unless %i[COMPLETED SUBMITTED].include?(command.state)
 
@@ -113,20 +129,30 @@ class Trading
     @units = [SDK.to_decimal(position.quantity), @ordered].min
   end
 
-  # Runs on every way out, also after Ctrl+C: try once to close, then warn when a position may be left.
+  # Runs on every way out, also after a stop: the warning first, then try once to close. SignIn disconnects only after that.
   def finish
-    if $!.is_a?(SignalException) && @may_be_open # rubocop:disable Style/SpecialGlobalVars
-      tell "Stopping. #{@position_id ? "Position #{@position_id}" : 'A position'} and the connection stay open if the program is ended now."
+    stop = $! if $!.is_a?(SignalException) # rubocop:disable Style/SpecialGlobalVars
+    if stop && @may_be_open
+      tell "WARNING: stopping. #{@position_id ? "Position #{@position_id}" : 'A position'} and the connection stay open if the program is ended now."
     end
-    if @may_be_open && @position_id && !@close_sent
-      begin
-        close
-      rescue SDK::ApiException => e
-        tell "close: #{e.code}"
-      end
-    end
+    SignIn.undisturbed { finish_close(stop) } if @may_be_open && @position_id
   ensure
     tell "WARNING: #{@position_id ? "position #{@position_id}" : 'a position'} may still be open. Check your account." if @may_be_open
+  end
+
+  # After Ctrl+C there is time. After a normal stop (TERM) or a closed terminal (HUP) there is not: the connection is closed when the
+  # close was answered, or 2 seconds after it was sent. Never at the same time: a disconnect can overtake a close that waits behind
+  # another trade, and the service then refuses the close.
+  def finish_close(stop)
+    start_close
+    if stop && SignIn.in_a_hurry?(stop)
+      40.times { @answered ? break : sleep(0.05) }
+      @closing.join(0.5) if @answered
+    else
+      @closing.join(60)
+    end
+    error = @closing.alive? ? nil : @closing.value
+    tell "close: #{error.is_a?(SDK::ApiException) ? error.code : error.class}" if error
   end
 
   def tell(text) = SignIn.say(text)

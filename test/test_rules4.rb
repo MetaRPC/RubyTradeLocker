@@ -229,6 +229,126 @@ module TradeLockerTests
     end
   end
 
+  # A stop of the trading example while it protects its position. The service does one trade after the other, and it refuses a trade
+  # whose turn comes after the disconnect.
+  class StopOrderTest < FakeServiceTest
+    def run_until_protect(slow)
+      @state.trade_state = :COMPLETED
+      @state.positions = []
+      @state.position_after_trade = %w[p9 7 600]
+      gate = Mutex.new
+      @order = Queue.new
+      @protecting = Queue.new
+      order = @order
+      protecting = @protecting
+      @state.define_singleton_method(:trade) do |operation, request, call|
+        order << "#{operation} sent"
+        gate.synchronize do
+          if operation == "PositionModify"
+            protecting << true
+            sleep(slow)
+          end
+          raise GRPC::NotFound, "Connection was disconnected before dispatch." if count("Disconnect").positive?
+
+          super(operation, request, call).tap { order << "#{operation} done" }
+        end
+      end
+      @state.define_singleton_method(:saw) do |method, request, call|
+        order << method if method == "Disconnect"
+        super(method, request, call)
+      end
+      @old = $stdout
+      $stdout = @out = StringIO.new
+      ENV["MRPC_GRPC_SERVER"] = @server.address
+      ENV["TRADELOCKER_ACCOUNT_NUMBER"] = "1001"
+      ENV["CTRADER_ACCESS_TOKEN"] = ENV["TRADELOCKER_EMAIL"] = ENV["TRADELOCKER_PASSWORD"] = ENV["TRADELOCKER_SERVER"] = "x"
+      @program = background do
+        SignIn.main { |account| Trading.run(account) }
+      rescue SystemExit => e
+        e.status
+      end
+      assert @protecting.pop(timeout: 30), "it never protected the position"
+      @started = Time.now
+    end
+
+    def teardown
+      $stdout = @old if @old
+      %w[MRPC_GRPC_SERVER TRADELOCKER_ACCOUNT_NUMBER CTRADER_ACCESS_TOKEN TRADELOCKER_EMAIL TRADELOCKER_PASSWORD TRADELOCKER_SERVER].each { |name| ENV.delete(name) }
+      super
+    end
+
+    def stop(name) = @program.raise(SignalException.new(name))
+
+    # The status the program ended with, and what reached the service in which order.
+    def ended
+      status = @program.value
+      @took = Time.now - @started
+      seen = Array.new(@order.size) { @order.pop }
+      [status, seen]
+    end
+
+    HURRY = %w[TERM HUP] & Signal.list.keys
+
+    HURRY.each do |signal|
+      define_method("test_#{signal}_the_disconnect_waits_for_a_close_behind_a_slow_trade") do
+        run_until_protect(1)
+        stop(signal)
+        status, seen = ended
+        assert_equal 128 + Signal.list[signal], status
+        assert_operator seen.index("PositionClose done"), :<, seen.index("Disconnect"), seen.inspect
+        assert_empty @state.positions
+        assert_equal 1, seen.count("PositionClose sent")
+      end
+
+      define_method("test_#{signal}_the_disconnect_goes_out_two_seconds_after_the_close_at_the_latest") do
+        run_until_protect(7)
+        stop(signal)
+        status, seen = ended
+        assert_equal 128 + Signal.list[signal], status
+        assert_operator seen.index("PositionClose sent"), :<, seen.index("Disconnect"), seen.inspect
+        assert_operator @took, :>=, 2
+        assert_operator @took, :<, 6.5
+        lines = @out.string.lines
+        assert_operator lines.index { |l| l.start_with?("WARNING: stopping. Position p9 and the connection") }, :<, lines.index { |l| l.include?("may still be open") }
+        assert_includes @out.string, "WARNING: position p9 may still be open"
+      end
+    end
+
+    def test_after_ctrl_c_the_close_gets_the_time_it_needs
+      run_until_protect(4)
+      stop("INT")
+      status, seen = ended
+      assert_equal 130, status
+      assert_operator seen.index("PositionClose done"), :<, seen.index("Disconnect"), seen.inspect
+      assert_empty @state.positions
+    end
+
+    def test_a_stop_while_the_close_waits_does_not_cancel_it
+      run_until_protect(0)
+      release = Queue.new
+      order = @order
+      @state.define_singleton_method(:trade) do |operation, request, call|
+        order << "#{operation} sent"
+        release.pop if operation == "PositionClose"
+        super(operation, request, call)
+      end
+      wait_until { @state.count("Disconnect").positive? || !@program.alive? || order_has("PositionClose sent") }
+      stop("INT")
+      sleep(0.3)
+      release << true
+      status, seen = ended
+      assert_equal 130, status
+      assert_equal 1, seen.count("PositionClose sent")
+      assert_empty @state.positions
+    end
+
+    def order_has(entry)
+      seen = Array.new(@order.size) { @order.pop }
+      seen.each { |x| @order << x }
+      seen.include?(entry)
+    end
+  end
+
   class DumpTest < FakeServiceTest
     def dumps(object)
       log = StringIO.new

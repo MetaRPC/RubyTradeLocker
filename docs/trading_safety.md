@@ -82,6 +82,9 @@ Set `client_request_id` yourself when you want to look a trade up in every case.
 
 Never send a close again when you do not know what became of it. Read the positions first.
 
+Do not disconnect at the same time as you close. The disconnect can overtake a close that waits behind another trade.
+The service then refuses the close, and the position stays open. Wait for the answer of the close first, or 2 seconds when there is no time.
+
 ## Request ids
 
 Every trade carries a `client_request_id` of 8 to 100 characters (`A-Z a-z 0-9 _ -`). The SDK makes one when you give none.

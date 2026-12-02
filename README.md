@@ -78,7 +78,9 @@ bundle exec ruby examples/quickstart.rb
 | [trading.rb](examples/trading.rb) | opens, protects and closes a small position |
 
 They let you choose a demo account, refuse live ones and always disconnect.
-**Ctrl+C in `trading.rb`:** before the buy, nothing is bought. After the buy, it tries once to close the position.
+**Ctrl+C in `trading.rb`:** before the buy, nothing is bought. After the buy, it tries once to close the position, then disconnects.
+After a normal stop (SIGTERM) or a closed terminal (SIGHUP) there is little time: it warns first, sends the close,
+and disconnects when the close is answered or after 2 seconds.
 If a position or a connection may be left open, it prints a `WARNING`. A closed output (`| head`) does not stop that. They read `MRPC_API_KEY` and
 `TRADELOCKER_EMAIL`, `TRADELOCKER_PASSWORD`, `TRADELOCKER_SERVER`.
 

@@ -35,18 +35,32 @@ module SignIn
     say("Stopped.")
     exit(128 + e.signo)
   ensure
-    disconnect(account) if account
+    disconnect(account, hurry: in_a_hurry?(e)) if account
+  end
+
+  # A normal stop (TERM) or a closed terminal (HUP) gives a program only a few seconds. Ctrl+C gives time.
+  def self.in_a_hurry?(stop) = stop.is_a?(SignalException) && stop.signo != Signal.list["INT"]
+
+  # A second stop must not cut off the clean-up.
+  def self.undisturbed
+    old = (%w[INT TERM HUP] & Signal.list.keys).to_h { |name| [name, Signal.trap(name) { nil }] }
+    yield
+  ensure
+    old&.each { |name, handler| Signal.trap(name, handler || "DEFAULT") }
   end
 
   # An open connection costs money until it is disconnected, so this runs in every case, also after Ctrl+C, a normal stop and a
-  # closed terminal.
-  def self.disconnect(account)
-    old = (%w[INT TERM HUP] & Signal.list.keys).to_h { |name| [name, Signal.trap(name) { nil }] } # a second Ctrl+C must not stop the clean-up
-    failed = account.disconnect_all
+  # closed terminal. In a hurry it waits 2 seconds at most, with the warning first.
+  def self.disconnect(account, hurry: false)
+    ids = account.connection_ids
+    say("WARNING: the connection stays open and costs money if the program is ended now.") if hurry && !ids.empty?
+    failed = undisturbed do
+      work = Thread.new { account.disconnect_all }
+      work.join(hurry ? 2 : nil) ? work.value : ids
+    end
     say("WARNING: #{failed.size} connection(s) may still be open and cost money.") unless failed.empty?
   ensure
     account.close
-    old&.each { |name, handler| Signal.trap(name, handler || "DEFAULT") }
   end
 
   def self.sign_in(account)
