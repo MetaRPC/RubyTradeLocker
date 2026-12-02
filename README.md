@@ -39,10 +39,13 @@ begin
   summary = account.account_summary
   puts "#{MetaRPC::TradeLocker.to_decimal(summary.balance)&.to_s('F') || 'balance not available'} #{summary.currency}"
 ensure
-  account.connection_ids.each { |id| account.disconnect(id) } # stops the cost
+  failed = account.disconnect_all # stops the cost
+  warn "#{failed.size} connection(s) may still be open and cost money" unless failed.empty?
   account.close
 end
 ```
+
+Ruby runs the `ensure` part also after Ctrl+C and a normal stop (SIGTERM), so the connection is closed. It does not run after a hard kill.
 
 Keep passwords and keys out of your source files.
 
@@ -62,7 +65,9 @@ bundle exec ruby examples/quickstart.rb
 | [low_level.rb](examples/low_level.rb) | raw requests and replies |
 | [trading.rb](examples/trading.rb) | opens, protects and closes a small position |
 
-They let you choose a demo account, refuse live ones and always disconnect. They read `MRPC_API_KEY` and
+They let you choose a demo account, refuse live ones and always disconnect.
+**Ctrl+C in `trading.rb`:** before the buy, nothing is bought. After the buy, it tries once to close the position.
+If a position or a connection may be left open, it prints a `WARNING`. They read `MRPC_API_KEY` and
 `TRADELOCKER_EMAIL`, `TRADELOCKER_PASSWORD`, `TRADELOCKER_SERVER`.
 
 ## Three layers
@@ -83,7 +88,10 @@ They let you choose a demo account, refuse live ones and always disconnect. They
 - **`COMPLETED` means "processing finished", not "fully filled".** Read the position to see its real size.
 - A refused trade is not an error: it comes back as a command with the state `:REJECTED` and an `error_code`.
 - **One call uses one connection from start to end.** Connecting another account meanwhile never moves a running call or stream.
-- Connecting again does not close the earlier connection. `connection_ids` lists the open ones.
+- Connecting again does not close the earlier connection. `connection_ids` lists the open ones, `disconnect_all` closes them.
+- **Stopping wins.** A `Timeout` during a trade gives `TradeOutcomeUnknown`. Ctrl+C, a signal and `exit` go on as they are, and their `trade_outcome` names the trade. See [docs/trading_safety.md](docs/trading_safety.md).
+- **Some accounts net positions:** an order changes an older position. `buy_market_and_wait` tells you (`origin`), and `filled` is what your order added.
+- A slow loop gets the newest list and the newest price of each symbol, not old ones.
 - TradeLocker `history` normally returns only the current broker session. Check `coverage`.
 - Reads are retried up to twice when the service is briefly unavailable. Streams reconnect by themselves, also when the link dies silently.
 - `on_trade` repeats the full list even when nothing changed. Compare it with the previous list.

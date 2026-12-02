@@ -98,6 +98,7 @@ module TradeLockerTests
       assert_equal @first, sent_on("GetCommand")
       @account.get_command("OrderSend", e.client_request_id)
       assert_equal @first, sent_on("GetCommand"), "the object remembers where the trade was sent"
+      assert_equal @first, @account.connection_of("OrderSend", e.client_request_id)
       @account.get_command("OrderSend", "of-another-program")
       assert_equal @second, sent_on("GetCommand")
       @account.get_command("OrderSend", "of-another-program", connection_id: "c-3")
@@ -285,7 +286,7 @@ module TradeLockerTests
       @state.trade_state = :SUBMITTED
       @state.position_after_trade = ["new", "7", "20", "sell"]
       result = @sugar.sell_market_and_wait("EURUSD", 20, timeout: 2)
-      assert_equal ["new", 20, "sell"], [result.position_id, result.size, @state.requests["OrderSend"].side]
+      assert_equal ["new", 20, 20, :new, "sell"], [result.position_id, result.size, result.filled, result.origin, @state.requests["OrderSend"].side]
     end
 
     def test_a_position_that_grew_tells_how_much
@@ -293,7 +294,17 @@ module TradeLockerTests
       @state.position_after_trade = %w[p9 7 130]
       def (@state).trade(operation, request, call) = super.tap { self.positions = [%w[p9 7 130]] }
       result = @sugar.buy_market_and_wait("EURUSD", 30)
-      assert_equal [130, 30], [result.size, result.filled]
+      assert_equal [130, 30, :existed], [result.size, result.filled, result.origin]
+    end
+
+    def test_filled_is_not_told_when_the_side_does_not_match
+      @state.positions = [["p9", "7", "1000", "buy"]]
+      [%w[p9 7 400 buy], %w[p9 7 2000 sell]].each do |after|
+        @state.positions = [["p9", "7", "1000", "buy"]]
+        @state.define_singleton_method(:trade) { |operation, request, call| super(operation, request, call).tap { self.positions = [after] } }
+        result = @sugar.sell_market_and_wait("EURUSD", 600)
+        assert_equal ["p9", :existed, nil], [result.position_id, result.origin, result.filled], after.inspect
+      end
     end
 
     def test_no_position_gives_a_warning_and_nothing_hangs
@@ -325,13 +336,46 @@ module TradeLockerTests
       assert_includes result.warning, "could not be read"
     end
 
-    def test_a_timeout_after_the_order_keeps_the_answer
+    def test_a_timeout_after_the_order_is_not_swallowed_and_keeps_the_answer
       @state.commands = [:SUBMITTED] * 99
-      result = Timeout.timeout(1) { @sugar.buy_market_and_wait("EURUSD", 1) }
-      assert_equal [:SUBMITTED, @state.requests["OrderSend"].client_request_id, nil], [result.command.state, result.command.client_request_id, result.position]
-      refute_nil result.error
-      refute_nil result.warning
+      e = refused(SDK::TradeOutcomeUnknown) { Timeout.timeout(1) { @sugar.buy_market_and_wait("EURUSD", 1) } }
+      assert_equal [:SUBMITTED, e.client_request_id], [e.results[0].command.state, e.results[0].command.client_request_id]
+      assert_equal @state.requests["OrderSend"].client_request_id, e.client_request_id
+      assert_predicate e, :by_caller?
       assert_equal 1, @state.count("OrderSend")
+    end
+
+    def test_a_stop_after_the_order_goes_on
+      [Interrupt, SystemExit, SignalException.new("TERM")].each do |stop|
+        @state.commands = [:SUBMITTED] * 99
+        @state.reset
+        sent = 0
+        thread = background do
+          loop do
+            @sugar.buy_market_and_wait("EURUSD", 1)
+            sent += 1
+          rescue => e # rubocop:disable Style/RescueStandardError
+            sent = e
+          end
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          e
+        end
+        wait_until { @state.count("GetCommand") >= 1 }
+        thread.raise(stop)
+        e = thread.value
+        assert_kind_of SDK::StoppedTrade, e
+        assert_equal [@state.requests["OrderSend"].client_request_id, :SUBMITTED], [e.trade_outcome.client_request_id, e.trade_outcome.results[0].command.state]
+        assert_equal [0, 1], [sent, @state.count("OrderSend")]
+      end
+    end
+
+    def test_closing_the_account_after_the_order_keeps_the_request_id
+      @state.commands = [:SUBMITTED] * 99
+      thread = background { @sugar.buy_market_and_wait("EURUSD", 1) }
+      wait_until { @state.count("GetCommand") >= 1 }
+      @account.close
+      e = refused(SDK::TradeOutcomeUnknown) { thread.value }
+      assert_equal [@state.requests["OrderSend"].client_request_id, SDK::ClosedError], [e.client_request_id, e.cause.class]
     end
 
     def test_a_lost_order_keeps_its_request_id
@@ -383,9 +427,10 @@ module TradeLockerTests
       assert_equal [true, true, false], results.map(&:attempted)
     end
 
-    def test_an_interrupt_loses_no_result
+    def test_a_timeout_is_not_swallowed_and_loses_no_result
       @state.trade_delay = 0.4
-      results = Timeout.timeout(0.6) { @sugar.close_all }
+      e = refused(SDK::TradeOutcomeUnknown) { Timeout.timeout(0.6) { @sugar.close_all } }
+      results = e.results
       assert_equal [[:SUBMITTED, false], [nil, true], [nil, false]], results.map { |r| [r.command&.state, r.unknown?] }
       assert_kind_of SDK::TradeOutcomeUnknown, results[1].error
       assert_equal @state.requests["PositionClose"].client_request_id, results[1].error.client_request_id
@@ -393,7 +438,7 @@ module TradeLockerTests
     end
 
     def test_an_interrupt_between_two_closes_loses_no_result
-      [->(_) { raise Class.new(Exception) }, ->(_) { throw :out }].each do |leave|
+      [->(_) { raise Class.new(Exception), "stop" }, ->(_) { raise IOError }, ->(_) { throw :out }].each do |leave|
         @state.reset
         sugar = SDK::TradeLockerSugar.new(@service)
         sugar.define_singleton_method(:close_one) do |result, *rest|
@@ -401,11 +446,48 @@ module TradeLockerTests
           super(result, *rest)
         end
         sugar.singleton_class.send(:private, :close_one)
-        results = catch(:out) { sugar.close_all }
+        e = begin
+          catch(:out) { sugar.close_all }
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          e
+        end
+        lost = e.is_a?(SDK::StoppedTrade) ? e.trade_outcome : e
+        assert_kind_of SDK::TradeOutcomeUnknown, lost
+        results = lost.results
+        assert_equal results[0].client_request_id, lost.client_request_id
         assert_equal [:SUBMITTED, nil, nil], results.map { |r| r.command&.state }
         assert_equal [true, false, false], results.map(&:attempted)
         assert_equal 1, @state.count("PositionClose")
       end
+    end
+
+    def test_a_stop_goes_on_and_nothing_more_is_sent
+      @state.trade_delay = 0.5
+      sent = 0
+      thread = background do
+        loop do
+          @sugar.close_all
+          sent += 1
+          @sugar.buy_market("EURUSD", 1)
+        rescue => e # rubocop:disable Style/RescueStandardError
+          sent = e
+        end
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        e
+      end
+      @state.started.pop(timeout: 5)
+      @state.started.pop(timeout: 5)
+      thread.raise(Interrupt)
+      e = thread.value
+      assert_equal [Interrupt, 0], [e.class, sent]
+      assert_equal [[:SUBMITTED, false], [nil, true], [nil, false]], e.trade_outcome.results.map { |r| [r.command&.state, r.unknown?] }
+      assert_equal [2, 0], [@state.count("PositionClose"), @state.count("OrderSend")]
+    end
+
+    def test_a_stop_before_anything_was_sent_goes_on_as_it_is
+      @state.symbols_delay = 1
+      e = assert_raises(Timeout::Error) { Timeout.timeout(0.3) { @sugar.close_all("EURUSD") } }
+      refute_kind_of SDK::TradeOutcomeUnknown, e
     end
 
     def test_the_callers_own_block_may_leave_as_it_likes
@@ -455,7 +537,7 @@ module TradeLockerTests
       told = []
       @account.on_quotes("7", on_reconnect: ->(r) { told << r.code }).each do |event|
         sleep(0.6)
-        break if event.sequence == 2
+        break if event.sequence >= 2
       end
       assert_empty told
     end

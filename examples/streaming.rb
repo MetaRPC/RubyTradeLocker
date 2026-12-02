@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Prints live EURUSD prices for 30 seconds. Sends no orders. Run: ruby examples/streaming.rb
+# Prints live EURUSD prices for 30 seconds, or until Ctrl+C. Sends no orders. Run: ruby examples/streaming.rb
 require_relative "sign_in"
 
 module Streaming

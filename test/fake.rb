@@ -20,7 +20,7 @@ module Fake
   class State
     attr_accessor :fail_reads, :fail_streams, :end_streams, :positions, :fail_all, :trade_failure, :trade_detail, :trade_delay, :trade_state, :command_state,
                   :command_missing, :connect_without_id, :symbols_of, :symbols_delay, :stream_failure, :silent_streams, :commands, :fail_commands,
-                  :position_after_trade, :connects, :disconnect_unknown
+                  :position_after_trade, :connects, :disconnect_unknown, :disconnect_broken, :disconnects, :fail_quotes, :connect_failure
     attr_reader :metadata, :requests, :started, :streams_ended
 
     def initialize
@@ -47,6 +47,10 @@ module Fake
       @position_after_trade = nil # added to the positions by a market order
       @connects = []          # ids Connect was asked with
       @disconnect_unknown = false
+      @disconnect_broken = nil
+      @disconnects = []
+      @fail_quotes = 0
+      @connect_failure = nil
       @started = Queue.new    # one entry per trade that arrived
       @streams_ended = Queue.new
       reset
@@ -107,6 +111,7 @@ module Fake
     def connect(request, call)
       @state.connects << call.metadata["id"]
       @state.saw("Connect", request, call)
+      raise GRPC::BadStatus.new_status_exception(*@state.connect_failure) if @state.connect_failure
       raise GRPC::NotFound, "GRANT_NOT_FOUND: sign in again" if request.grant_id != "grant-1"
       return PB::ConnectionReply.new if @state.connect_without_id
 
@@ -124,8 +129,10 @@ module Fake
     end
 
     def disconnect(request, call)
+      @state.disconnects << call.metadata["id"]
       @state.saw("Disconnect", request, call)
-      raise GRPC::NotFound, "TERMINAL_INSTANCE_NOT_FOUND: Connection not found" if @state.disconnect_unknown
+      raise GRPC::NotFound, "TERMINAL_INSTANCE_NOT_FOUND: Connection not found" if @state.disconnect_unknown == true || @state.disconnect_unknown == call.metadata["id"]
+      raise GRPC::Internal, "broken" if @state.disconnect_broken && @state.disconnect_broken == call.metadata["id"]
 
       PB::Empty.new
     end
@@ -175,6 +182,8 @@ module Fake
 
     def quote(request, call)
       @state.saw("Quote", request, call)
+      raise GRPC::FailedPrecondition, "RATE_LIMITED" if @state.take(:fail_quotes)
+
       PB::Quote.new(symbol_id: request.symbol_id, bid: Fake.decimal("1.10001"))
     end
 
@@ -248,7 +257,7 @@ module Fake
       Enumerator.new do |events|
         (1..).each do |sequence|
           events << PB::StreamEvent.new(sequence: sequence, kind: "account")
-          sleep(0.01)
+          sleep(0.03)
         end
       ensure
         ended << true

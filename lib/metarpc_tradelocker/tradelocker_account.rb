@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "bigdecimal"
 require "grpc"
 require "securerandom"
 require_relative "errors"
@@ -7,8 +8,19 @@ require_relative "event_stream"
 
 module MetaRPC
   module TradeLocker
-    # What this object remembers of a trade it sent. resting: it was a limit or stop order.
-    SentTrade = Struct.new(:operation, :connection_id, :resting)
+    # One connection as an operation uses it. era changes when the id comes to belong to another account.
+    class Lease # not a Struct: pp would print the id
+      attr_reader :id, :era
+
+      def initialize(id, era)
+        @id = id
+        @era = era
+      end
+
+      def inspect = "#<connection>"
+      alias to_s inspect
+    end
+    private_constant :Lease
 
     # Low layer: one method per call of the MetaRPC TradeLocker API.
     #
@@ -27,6 +39,8 @@ module MetaRPC
       REQUEST_ID = /\A[A-Za-z0-9_-]{8,100}\z/
       READ_TRIES = 3
       REMEMBERED_TRADES = 2000
+      DISCONNECT_LIMIT = 10
+      ANSWER_LIMIT = 1_000_000
       LOCAL_HOSTS = %w[localhost 127.0.0.1 [::1]].freeze
       CODES = GRPC::Core::StatusCodes
       CHANNEL_ARGS = {
@@ -42,7 +56,7 @@ module MetaRPC
         "grpc.keepalive_permit_without_calls" => 0,
         "grpc.http2.max_pings_without_data" => 0
       }.freeze
-      private_constant :GUID, :REQUEST_ID, :READ_TRIES, :REMEMBERED_TRADES, :LOCAL_HOSTS, :CODES, :CHANNEL_ARGS
+      private_constant :GUID, :REQUEST_ID, :READ_TRIES, :REMEMBERED_TRADES, :DISCONNECT_LIMIT, :ANSWER_LIMIT, :LOCAL_HOSTS, :CODES, :CHANNEL_ARGS
 
       Stubs = Struct.new(:auth, :connection, :account, :market, :trading, :history, :streams, :capabilities)
       private_constant :Stubs
@@ -56,6 +70,14 @@ module MetaRPC
         text
       end
 
+      # A number of seconds in the given limits, or an ArgumentError.
+      def self.seconds(value, name, limits)
+        real = value.is_a?(Integer) || value.is_a?(Float) || value.is_a?(Rational) || value.is_a?(BigDecimal)
+        return value if real && value.finite? && limits.cover?(value)
+
+        raise ArgumentError, "#{name} must be a number of seconds from #{limits.begin} to #{limits.end}"
+      end
+
       attr_reader :api_key, :grpc_server
 
       # The current connection id. Set by connect.
@@ -64,11 +86,19 @@ module MetaRPC
       # The grant from the last sign-in, and the broker accounts it returned.
       attr_reader :grant_id, :accounts
 
-      # Time limit of one ordinary call, in seconds.
-      attr_accessor :call_timeout
+      # Time limit of one ordinary call with all its tries, in seconds (0.1 to 600).
+      attr_reader :call_timeout
 
-      # A stream on which nothing arrived for so many seconds is opened again.
-      attr_accessor :stream_silence
+      # A stream on which nothing arrived for so many seconds (0.1 to 3600) is opened again.
+      attr_reader :stream_silence
+
+      def call_timeout=(value)
+        @call_timeout = self.class.seconds(value, "call_timeout", 0.1..600)
+      end
+
+      def stream_silence=(value)
+        @stream_silence = self.class.seconds(value, "stream_silence", 0.1..3600)
+      end
 
       # Creates the client. No network call is made.
       #
@@ -78,20 +108,28 @@ module MetaRPC
       # call_timeout: time limit of one ordinary call, in seconds.
       def initialize(api_key = nil, grpc_server: nil, id: nil, call_timeout: 30)
         @api_key = [api_key, ENV.fetch("MRPC_API_KEY", nil), "TRIAL"].map { |key| key.to_s.strip }.find { |key| !key.empty? }
+        raise ArgumentError, "The API key contains characters that cannot be sent." unless @api_key.match?(/\A[\x21-\x7e]+\z/)
+
         @grpc_server = grpc_server.to_s.strip
         @grpc_server = DEFAULT_SERVER if @grpc_server.empty?
         @given_id = guid(id.to_s)
         @id = @given_id
         @grant_id = ""
         @accounts = []
-        @call_timeout = call_timeout
-        @stream_silence = 45
+        self.call_timeout = call_timeout
+        self.stream_silence = 45
         @secure, @target = parse_server(@grpc_server)
         @mutex = Mutex.new
         @streams = []
         @open_ids = []
         @unanswered = {}
         @trades = {}
+        @commands = ObjectSpace::WeakMap.new
+        @used_ids = []
+        @eras = Hash.new(0)
+        @list_eras = Hash.new(0)
+        @account_of = {}
+        @process = Process.pid
         @closed = false
       end
 
@@ -106,8 +144,40 @@ module MetaRPC
       # It also holds the id of a Connect whose answer was lost: that connection may be open.
       def connection_ids = @mutex.synchronize { @open_ids.dup }
 
-      # What this object remembers of a trade it sent, or nil.
-      def sent_trade(client_request_id) = @mutex.synchronize { @trades[client_request_id] }
+      # The connection a trade was sent on: of a Command this object got, or of an operation and a request id.
+      # nil when this object did not send it. One request id on several connections raises AMBIGUOUS_REQUEST_ID for an operation and id.
+      def connection_of(command_or_operation, client_request_id = nil)
+        @mutex.synchronize do
+          if command_or_operation.is_a?(PB::Command)
+            index = @commands[command_or_operation]
+            return @used_ids[index] if index
+
+            command_or_operation, client_request_id = command_or_operation.operation, command_or_operation.client_request_id
+          end
+          sent = @trades[[command_or_operation, client_request_id]]
+          next nil if sent.nil?
+          next sent.keys.first if sent.size == 1
+
+          raise ApiException.new("AMBIGUOUS_REQUEST_ID", "AMBIGUOUS_REQUEST_ID: #{client_request_id} was sent on several connections; give connection_id",
+                                 CODES::FAILED_PRECONDITION, reason: true).tap { |e| e.client_request_id = client_request_id }
+        end
+      end
+
+      # :resting (a limit or stop order) or :direct, when this object sent the trade on that connection, else nil.
+      def sent_trade(operation, client_request_id, connection_id)
+        @mutex.synchronize { @trades.dig([operation, client_request_id], connection_id) }
+      end
+
+      # Used by the layers above: takes the connection for a whole operation. Every step then uses it, or fails when it is gone.
+      def lease(connection_id = nil)
+        return connection_id if connection_id.is_a?(Lease)
+
+        chosen = connection_id || @id
+        @mutex.synchronize { Lease.new(chosen, @eras[chosen]) }
+      end
+
+      # Used by the layers above: changes whenever the symbol list of a connection has to be read again.
+      def list_era(connection_id) = @mutex.synchronize { @list_eras[connection_id] }
 
       # Ends the streams and closes the network channel. It does not disconnect the account, so the connection still costs money:
       # call disconnect first.
@@ -130,7 +200,7 @@ module MetaRPC
 
       # The raw sign-in call. Fills grant_id and accounts. Not retried.
       def authenticate(request)
-        reply = once(stubs.auth, :authenticate, request, "")
+        reply = once(stubs.auth, :authenticate, request, Lease.new("", 0))
         @grant_id = reply.grant_id
         @accounts = reply.accounts.to_a
         reply
@@ -141,87 +211,98 @@ module MetaRPC
       # The connection costs money until disconnect. Connecting again does not close the earlier connection: see connection_ids.
       #
       # The id of the new connection is chosen here (a trial gets its id from the service), so a lost answer is no problem:
-      # call connect again with the same account and grant, and the same connection is opened, not a second one.
+      # call connect again with the same account, and the same connection is opened, not a second one.
       def connect(account_id, grant_id = nil, connection_id: nil)
         grant = grant_id.nil? ? @grant_id : grant_id
         wanted = [grant, needed(account_id, "account_id")]
-        chosen = [guid(connection_id.to_s), @given_id, @mutex.synchronize { @unanswered[wanted] }.to_s, SecureRandom.uuid].find { |id| !id.empty? }
+        chosen = [guid(connection_id.to_s), @given_id, @mutex.synchronize { @unanswered[account_id] }.to_s, SecureRandom.uuid].find { |id| !id.empty? }
         data = open_connection(wanted, chosen)
-        @mutex.synchronize do
-          @unanswered.delete(wanted)
-          @open_ids.delete(chosen)
-          @open_ids << data.id unless @open_ids.include?(data.id)
-          @grant_id = grant
-          @id = data.id
-        end
+        opened(data.id, chosen, account_id)
+        @grant_id = grant
+        @id = data.id
         data
       end
 
       # Checks a connection (the current one when none is named) without opening a new one.
-      def connect_by_token(connection_id: nil) = read(stubs.connection, :connect_by_token, PB::Empty.new, connection_id || id)
+      def connect_by_token(connection_id: nil) = read(stubs.connection, :connect_by_token, PB::Empty.new, connection_id)
 
       # Repairs the broker link of a connection. Nothing is sent to the market. Not retried.
       def reconnect(force: false, connection_id: nil)
         request = force ? PB::ReconnectRequest.new(force_reconnection: true) : PB::ReconnectRequest.new
-        once(stubs.connection, :reconnect, request, connection_id || id)
+        once(stubs.connection, :reconnect, request, connection_id)
       end
 
       # Closes a connection (the current one when none is named), so it costs nothing any more. Open positions and orders stay at
-      # the broker. Not retried.
+      # the broker. Not retried. It takes 10 seconds at most and is not stopped by a Timeout or Thread#raise meanwhile.
       def disconnect(connection_id = nil)
-        target = connection_id || id
-        begin
-          once(stubs.connection, :disconnect, PB::Empty.new, target)
+        target = lease(connection_id).id
+        Thread.handle_interrupt(Exception => :never) do
+          once(stubs.connection, :disconnect, PB::Empty.new, Lease.new(target, nil), [DISCONNECT_LIMIT, @call_timeout].min)
+          closed(target)
         rescue ApiException => e
-          forget(target) if e.code == "TERMINAL_INSTANCE_NOT_FOUND"
+          closed(target) if e.code == "TERMINAL_INSTANCE_NOT_FOUND"
           raise
         end
-        forget(target)
         nil
+      end
+
+      # Closes every connection in connection_ids. It goes on after an error. Returns the ids that could not be closed and may still
+      # cost money; an empty list means that all are closed.
+      def disconnect_all
+        connection_ids.reject do |connection_id|
+          disconnect(connection_id)
+          true
+        rescue ApiException => e
+          e.code == "TERMINAL_INSTANCE_NOT_FOUND"
+        rescue StandardError
+          false
+        end
       end
 
       # ---------------------------------------------------------------- reads
 
       # What this deployment supports. Needs no connection.
-      def get_capabilities(connection_id: nil) = read(stubs.capabilities, :get_capabilities, PB::Empty.new, connection_id || id)
+      def get_capabilities(connection_id: nil) = read(stubs.capabilities, :get_capabilities, PB::Empty.new, connection_id)
 
       # Balance, equity, margin and profit. A missing value means "not available", never zero.
-      def account_summary(connection_id: nil) = read(stubs.account, :account_summary, PB::Empty.new, connection_id || id)
+      def account_summary(connection_id: nil) = read(stubs.account, :account_summary, PB::Empty.new, connection_id)
 
       # Open positions and pending orders.
-      def opened_orders(connection_id: nil) = read(stubs.account, :opened_orders, PB::Empty.new, connection_id || id)
+      def opened_orders(connection_id: nil, timeout: nil) = read(stubs.account, :opened_orders, PB::Empty.new, connection_id, timeout)
 
       # Deals in a time range of at most 31 days. limit is needed: 1 to 1000. Check has_more.
       # TradeLocker normally returns only the current broker session: check coverage. Deal profit is usually not available.
-      def history(request, connection_id: nil) = read(stubs.account, :history, request, connection_id || id)
+      def history(request, connection_id: nil) = read(stubs.account, :history, request, connection_id)
 
       # Recent events and commands of the connection.
-      def journal(connection_id: nil) = read(stubs.account, :journal, PB::Empty.new, connection_id || id)
+      def journal(connection_id: nil) = read(stubs.account, :journal, PB::Empty.new, connection_id)
 
       # All instruments.
-      def symbols(connection_id: nil) = read(stubs.market, :symbols, PB::Empty.new, connection_id || id)
+      def symbols(connection_id: nil) = read(stubs.market, :symbols, PB::Empty.new, connection_id)
 
       # One instrument.
       def symbol_info(symbol_id, connection_id: nil)
-        read(stubs.market, :symbol_info, PB::SymbolRequest.new(symbol_id: needed(symbol_id, "symbol_id")), connection_id || id)
+        read(stubs.market, :symbol_info, PB::SymbolRequest.new(symbol_id: needed(symbol_id, "symbol_id")), connection_id)
       end
 
       # Current bid and ask.
       def quote(symbol_id, connection_id: nil)
-        read(stubs.market, :quote, PB::SymbolRequest.new(symbol_id: needed(symbol_id, "symbol_id")), connection_id || id)
+        read(stubs.market, :quote, PB::SymbolRequest.new(symbol_id: needed(symbol_id, "symbol_id")), connection_id)
       end
 
       # Margin an order would need. TradeLocker cannot tell: the service answers REQUIRED_MARGIN_UNSUPPORTED.
-      def required_margin(request, connection_id: nil) = read(stubs.market, :required_margin, request, connection_id || id)
+      def required_margin(request, connection_id: nil) = read(stubs.market, :required_margin, request, connection_id)
 
       # Price bars, at most 31 days. Periods: M1 M5 M15 M30 H1 H4 D1 W1 MN1. limit is needed: 1 to 1000. Check has_more.
-      def bars(request, connection_id: nil) = read(stubs.history, :bars, request, connection_id || id)
+      def bars(request, connection_id: nil) = read(stubs.history, :bars, request, connection_id)
 
       # The stored state of a trading command. The service keeps it under the connection that sent the trade.
       # Without connection_id: it asks on the connection this object used for that request id, else on the current one.
       def get_command(operation, client_request_id, connection_id: nil, timeout: nil)
         request = PB::GetCommandRequest.new(operation: needed(operation, "operation"), client_request_id: needed(client_request_id, "client_request_id"))
-        read(stubs.trading, :get_command, request, connection_id || sent_trade(client_request_id)&.connection_id || id, timeout)
+        target = connection_id || connection_of(operation, client_request_id) || id
+        target = target.id if target.is_a?(Lease)
+        came_from(read(stubs.trading, :get_command, request, Lease.new(target, nil), timeout), target)
       end
 
       # ---------------------------------------------------------------- trading: sent exactly once, never replayed
@@ -277,7 +358,8 @@ module MetaRPC
 
       def stubs
         @mutex.synchronize do
-          raise "This account object is closed." if @closed
+          raise ClosedError, "This account object is closed." if @closed
+          raise ClosedError, "This account object was made in another process. Make a new one after a fork." if @process != Process.pid
 
           @stubs ||= make_stubs
         end
@@ -296,18 +378,19 @@ module MetaRPC
 
       # Runs one gRPC operation on a thread of its own and waits for it. An exception thrown into the caller's thread
       # (Timeout, Thread#raise, Ctrl+C) then never interrupts gRPC in the middle of its work; it cancels the call instead.
+      #
+      # Returns the reply, or nil and the error. The error is a value: an error that leaves a thread would also hit the main thread
+      # when Thread.abort_on_exception is on, and an error that arrives from outside must not be taken for an answer.
       def execute(stub, method, request, headers, deadline)
         operation = stub.public_send(method, request, metadata: headers, deadline: deadline, return_op: true)
         worker = Thread.new do
-          Thread.current.report_on_exception = false
-          operation.execute
+          [operation.execute, nil]
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          [nil, e]
         end
-        reply = worker.value
-        raise ApiException.new("INTERNAL", "the service sent no answer", CODES::INTERNAL) if reply.nil?
-
-        reply
-      rescue Google::Protobuf::ParseError
-        raise ApiException.new("INTERNAL", "the answer of the service could not be read", CODES::INTERNAL)
+        reply, error = worker.value
+        error = ApiException.new("INTERNAL", "the service sent no answer", CODES::INTERNAL) if reply.nil? && error.nil?
+        [reply, error]
       ensure
         stop(operation, worker) if worker&.alive?
       end
@@ -315,82 +398,106 @@ module MetaRPC
       def stop(operation, worker)
         operation.cancel
         worker.join(1)
-      rescue GRPC::BadStatus, GRPC::Core::CallError
-        nil # the cancelled call
+      rescue GRPC::Core::CallError
+        nil # it ended already
       end
 
-      def once(stub, method, request, connection_id)
-        execute(stub, method, request, metadata(connection_id), Time.now + @call_timeout)
-      rescue GRPC::BadStatus => e
-        raise failed(e, connection_id)
+      def once(stub, method, request, connection, timeout = nil)
+        connection = lease(connection)
+        verify(connection)
+        reply, error = execute(stub, method, request, metadata(connection.id), Time.now + (timeout || @call_timeout))
+        raise failed(error, connection.id), cause: error if error
+
+        reply
       end
 
-      def read(stub, method, request, connection_id, timeout = nil)
+      def read(stub, method, request, connection, timeout = nil)
+        connection = lease(connection)
+        deadline = Time.now + (timeout || @call_timeout)
         attempt = 1
-        begin
-          execute(stub, method, request, metadata(connection_id), Time.now + (timeout || @call_timeout))
-        rescue GRPC::BadStatus => e
-          raise failed(e, connection_id) if e.code != CODES::UNAVAILABLE || attempt >= READ_TRIES
+        while true
+          verify(connection)
+          reply, error = execute(stub, method, request, metadata(connection.id), deadline)
+          return reply if error.nil?
+
+          again = error.is_a?(GRPC::Unavailable) && attempt < READ_TRIES && Time.now + (0.25 * attempt) < deadline
+          raise failed(error, connection.id), cause: error unless again
 
           sleep(0.25 * attempt)
           attempt += 1
-          retry
         end
       end
 
+      # The id may have come to belong to another account since the operation began. A lease without an era is not checked.
+      def verify(connection)
+        return if connection.era.nil? || @mutex.synchronize { @eras[connection.id] } == connection.era
+
+        raise ApiException.new("CONNECTION_REPLACED", "CONNECTION_REPLACED: this connection id now belongs to another account; nothing was sent",
+                               CODES::FAILED_PRECONDITION, reason: true).tap { |e| e.connection_id = connection.id }
+      end
+
       def failed(error, connection_id)
-        ApiException.from_status(error).tap { |e| e.connection_id = connection_id }
+        problem = case error
+                  when GRPC::BadStatus then ApiException.from_status(error)
+                  when ApiException then error.dup
+                  when Google::Protobuf::ParseError then ApiException.new("INTERNAL", "the answer of the service could not be read", CODES::INTERNAL)
+                  else ApiException.new("INTERNAL", "the call failed: #{error.class}", CODES::INTERNAL)
+                  end
+        problem.connection_id = connection_id
+        problem
       end
 
       def trade(operation, method, type, request, id_field, connection_id)
         raise TypeError, "expected #{type.name}, got #{request.class}" unless request.is_a?(type)
 
         needed(request[id_field.to_s], id_field)
-        used = connection_id || id
+        connection = lease(connection_id)
         copy = Google::Protobuf.deep_copy(request) # the caller's request is never changed
         copy.client_request_id = request_id = self.class.request_id(copy.client_request_id)
         stub = stubs.trading
-        headers = metadata(used)
+        headers = metadata(connection.id)
         deadline = Time.now + @call_timeout
-        remember(request_id, SentTrade.new(operation, used, request.is_a?(PB::PlaceOrderRequest) && request.type != "market"))
+        verify(connection)
+        remember(operation, request_id, connection.id, request.is_a?(PB::PlaceOrderRequest) && request.type != "market" ? :resting : :direct)
         # From here on the request may be on its way. Whatever goes wrong, it is never sent again.
-        settled = false
-        begin
-          reply = execute(stub, method, copy, headers, deadline)
-          settled = true
-          reply
-        rescue GRPC::BadStatus => e
-          settled = true
-          raise TradeOutcomeUnknown.new(operation, request_id, e.code, used) unless ApiException.refusal?(e)
+        stopped = -> { TradeOutcomeUnknown.new(operation, request_id, CODES::CANCELLED, connection.id, by_caller: true) }
+        Watched.run(stopped) do
+          reply, error = execute(stub, method, copy, headers, deadline)
+          next came_from(reply, connection.id) if error.nil?
 
-          raise failed(e, used).tap { |refused| refused.client_request_id = request_id }
-        rescue ApiException => e
-          settled = true
-          raise TradeOutcomeUnknown.new(operation, request_id, e.status_code, used)
-        ensure
-          # Timeout, Thread#raise or Ctrl+C. Not passed on as it is: the caller would lose the request id of a trade that may have happened.
-          unless settled || Interrupted.killed?
-            raise TradeOutcomeUnknown.new(operation, request_id, CODES::CANCELLED, used), cause: Interrupted.error
+          if ApiException.refusal?(error)
+            raise failed(error, connection.id).tap { |refused| refused.client_request_id = request_id }, cause: error
           end
+          status = error.is_a?(GRPC::BadStatus) ? error.code : CODES::INTERNAL
+          raise TradeOutcomeUnknown.new(operation, request_id, status, connection.id), cause: error
         end
       end
 
-      def remember(request_id, trade)
+      def remember(operation, request_id, connection_id, kind)
         @mutex.synchronize do
-          @trades.delete(request_id)
-          @trades[request_id] = trade
+          sent = @trades.delete([operation, request_id]) || {}
+          sent[connection_id] = kind
+          @trades[[operation, request_id]] = sent
           @trades.shift if @trades.size > REMEMBERED_TRADES
         end
       end
 
+      # Notes which connection a command belongs to.
+      def came_from(command, connection_id)
+        @mutex.synchronize do
+          @used_ids << connection_id unless @used_ids.include?(connection_id)
+          @commands[command] = @used_ids.index(connection_id) # the values must be plain numbers: a WeakMap does not keep others alive
+        end
+        command
+      end
+
       def open_connection(wanted, chosen)
         grant, account_id = wanted
-        was_open = may_be_open(wanted, chosen)
+        was_known = may_be_open(account_id, chosen)
         begin
-          reply = once(stubs.connection, :connect, PB::ConnectRequest.new(grant_id: grant, account_id: account_id), chosen)
+          reply = once(stubs.connection, :connect, PB::ConnectRequest.new(grant_id: grant, account_id: account_id), Lease.new(chosen, nil))
         rescue ApiException => e
-          forget(chosen) if !was_open && e.cause.is_a?(GRPC::BadStatus) && ApiException.refusal?(e.cause)
-          e.connection_id = chosen
+          refused_connect(account_id, chosen, was_known, e) if ApiException.refusal?(e.cause)
           raise
         end
         return reply.data unless reply.data.nil? || reply.data.id.empty?
@@ -398,34 +505,57 @@ module MetaRPC
         raise ApiException.new("INTERNAL", "the service answered without a connection id", CODES::INTERNAL).tap { |e| e.connection_id = chosen }
       end
 
-      def may_be_open(wanted, chosen)
+      # Returns whether the id was listed before this call.
+      def may_be_open(account_id, chosen)
         @mutex.synchronize do
-          @unanswered[wanted] = chosen
+          @unanswered[account_id] = chosen
           known = @open_ids.include?(chosen)
           @open_ids << chosen unless known
           known
         end
       end
 
-      def forget(connection_id)
+      # A refusal says nothing about an id that was known before: that connection may still be open.
+      def refused_connect(account_id, chosen, was_known, error)
+        @mutex.synchronize do
+          @open_ids.delete(chosen) unless was_known
+          @unanswered.delete(account_id) if !was_known || error.code == "CONNECTION_ID_IN_USE"
+        end
+      end
+
+      def opened(connection_id, chosen, account_id)
+        @mutex.synchronize do
+          @unanswered.delete(account_id)
+          @open_ids.delete(chosen)
+          @open_ids << connection_id unless @open_ids.include?(connection_id)
+          @list_eras[connection_id] += 1
+          @eras[connection_id] += 1 if @account_of.fetch(connection_id, account_id) != account_id
+          @account_of[connection_id] = account_id
+        end
+      end
+
+      def closed(connection_id)
         @mutex.synchronize do
           @open_ids.delete(connection_id)
           @unanswered.delete_if { |_, waiting| waiting == connection_id }
+          @list_eras[connection_id] += 1
         end
       end
 
       def subscribe(name, method, request, on_reconnect, connection_id, &block)
-        used = connection_id || id
+        connection = lease(connection_id)
         started = lambda do |stream|
           @mutex.synchronize do
-            raise "This account object is closed." if @closed
+            raise ClosedError, "This account object is closed." if @closed
 
             @streams << stream
           end
         end
         finished = ->(stream) { @mutex.synchronize { @streams.delete(stream) } }
-        stream = EventStream.new(name, @stream_silence, on_reconnect, started, finished) do
-          stubs.streams.public_send(method, request, metadata: metadata(used), return_op: true)
+        callbacks = { start: started, finish: finished, check: -> { verify(connection) } }
+        stream = EventStream.new(name, @stream_silence, on_reconnect, callbacks) do
+          verify(connection)
+          stubs.streams.public_send(method, request, metadata: metadata(connection.id), return_op: true)
         end
         block ? stream.each(&block) : stream
       end

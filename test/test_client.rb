@@ -160,7 +160,7 @@ module TradeLockerTests
     def test_a_closed_account_is_not_opened_again
       @account.close
       @account.close
-      assert_raises(RuntimeError) { @account.symbols }
+      assert_raises(SDK::ClosedError) { @account.symbols }
       assert_raises(RuntimeError) { @account.on_account { flunk } }
       assert_raises(RuntimeError) { TRADES["OrderSend"].call(@account) }
     end
@@ -318,8 +318,8 @@ module TradeLockerTests
       assert_equal 1, @state.count("OrderSend")
     end
 
-    # Ctrl+C, Thread#raise and any other exception thrown into the thread while the trade is on its way.
-    [Interrupt, IOError, StandardError, Class.new(Exception)].each_with_index do |kind, i|
+    # An ordinary error thrown into the thread while the trade is on its way.
+    [IOError, StandardError, GRPC::InvalidArgument, Class.new(StandardError)].each_with_index do |kind, i|
       define_method("test_a_trade_interrupted_by_an_exception_keeps_its_request_id_#{i}") do
         @state.trade_delay = 1
         thread = background do
@@ -334,6 +334,32 @@ module TradeLockerTests
         assert_equal @state.requests["OrderSend"].client_request_id, e.client_request_id
         assert_equal [CODES::CANCELLED, 1], [e.status_code, @state.count("OrderSend")]
         assert_kind_of kind, e.cause
+      end
+    end
+
+    # Ctrl+C, a signal, exit or another stop goes on as it is, so that a loop with rescue => e really stops. It says which trade was on its way.
+    [Interrupt, SystemExit, Class.new(Exception)].each_with_index do |kind, i|
+      define_method("test_a_stop_goes_on_and_keeps_the_request_id_#{i}") do
+        @state.trade_delay = 1
+        sent = 0
+        thread = background do
+          loop do
+            sent += 1
+            TRADES["OrderSend"].call(@account)
+          rescue => e # rubocop:disable Style/RescueStandardError
+            sent = e
+          end
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          e
+        end
+        @state.started.pop(timeout: 5)
+        thread.raise(kind.new("stop"))
+        e = thread.value
+        assert_kind_of kind, e
+        assert_kind_of SDK::StoppedTrade, e
+        assert_equal @state.requests["OrderSend"].client_request_id, e.trade_outcome.client_request_id
+        assert_equal [1, 1], [sent, @state.count("OrderSend")]
+        assert_predicate e.trade_outcome, :by_caller?
       end
     end
 
@@ -357,7 +383,7 @@ module TradeLockerTests
       account = SDK::TradeLockerAccount.new("key-1", grpc_server: server.address)
       e = refused(SDK::TradeOutcomeUnknown) { TRADES["OrderSend"].call(account) }
       assert_equal [CODES::INTERNAL, 1], [e.status_code, @state.count("OrderSend")]
-      assert_kind_of Google::Protobuf::ParseError, e.cause.cause
+      assert_kind_of Google::Protobuf::ParseError, e.cause
     ensure
       account&.close
       server&.stop
@@ -684,9 +710,11 @@ module TradeLockerTests
 
     def test_trading_closes_what_it_opened
       @state.trade_state = :COMPLETED
+      @state.positions = []
       @state.position_after_trade = %w[p9 7 600]
       output = run_example(Trading)
       assert_includes output, "position p9 has 600.0 units"
+      assert_equal "600", @state.requests["PositionClose"].quantity.value
       assert_includes output, "close: COMPLETED"
       assert_includes output, "The position is closed."
       assert_equal "p9", @state.requests["PositionClose"].position_id
@@ -722,6 +750,89 @@ module TradeLockerTests
       assert_includes choose([], ""), "no account"
     end
 
+    def test_trading_stops_when_there_is_a_position_already
+      @state.positions = [%w[old 7 5000]]
+      assert_includes run_example(Trading), "Nothing was bought"
+      assert_equal 0, @state.count("OrderSend")
+    end
+
+    def trading(**fake)
+      @state.trade_state = :COMPLETED
+      @state.positions = []
+      @state.position_after_trade = %w[p9 7 600]
+      fake.each { |name, value| @state.public_send("#{name}=", value) }
+      run_example(Trading)
+    end
+
+    def test_trading_closes_when_the_price_cannot_be_read
+      output = trading(fail_quotes: 9)
+      assert_includes output, "protect: RATE_LIMITED"
+      assert_includes output, "The position is closed."
+      refute_includes output, "WARNING"
+    end
+
+    def test_trading_warns_when_the_close_fails
+      @state.define_singleton_method(:trade) do |operation, request, call|
+        raise GRPC::PermissionDenied, "INSUFFICIENT_FUNDS: no" if operation == "PositionClose"
+
+        super(operation, request, call)
+      end
+      output = trading
+      assert_includes output, "WARNING: position p9 may still be open"
+    end
+
+    def test_trading_never_sends_a_close_again
+      @state.define_singleton_method(:trade) do |operation, request, call|
+        arrived(operation, request, call) if operation == "PositionClose"
+        raise GRPC::Unavailable, "" if operation == "PositionClose"
+
+        super(operation, request, call)
+      end
+      output = trading(command_state: :EXECUTION_UNKNOWN)
+      assert_includes output, "WARNING: position p9 may still be open"
+      assert_equal 1, @state.count("PositionClose")
+    end
+
+    def test_trading_closes_once_when_it_is_stopped_after_the_buy
+      account = @account
+      account.define_singleton_method(:quote) { |*, **| raise Interrupt, "Ctrl+C" }
+      old = $stdout
+      $stdout = out = StringIO.new
+      sign_in
+      @state.trade_state = :COMPLETED
+      @state.positions = []
+      @state.position_after_trade = %w[p9 7 600]
+      stopped = begin
+        Trading.run(account)
+      rescue Interrupt => e
+        e
+      end
+      assert_kind_of Interrupt, stopped
+      assert_includes out.string, "The position is closed."
+      assert_equal 1, @state.count("PositionClose")
+    ensure
+      $stdout = old
+    end
+
+    def test_trading_warns_when_it_is_stopped_while_buying
+      @state.trade_delay = 1
+      @state.positions = []
+      old = $stdout
+      $stdout = out = StringIO.new
+      sign_in
+      thread = background { Trading.run(@account) }
+      @state.started.pop(timeout: 5)
+      thread.raise(Interrupt)
+      assert_kind_of(Interrupt, begin
+        thread.value
+      rescue Interrupt => e
+        e
+      end)
+      assert_includes out.string, "WARNING: a position may still be open"
+    ensure
+      $stdout = old
+    end
+
     def test_the_examples_always_disconnect
       ENV["MRPC_GRPC_SERVER"] = @server.address
       ENV["TRADELOCKER_ACCOUNT_NUMBER"] = "1001"
@@ -739,7 +850,10 @@ module TradeLockerTests
 
     def test_trading_does_not_send_a_lost_order_again
       @state.trade_failure = CODES::UNAVAILABLE
-      assert_includes run_example(Trading), "outcome"
+      @state.positions = []
+      output = run_example(Trading)
+      assert_includes output, "outcome of OrderSend: COMPLETED"
+      assert_includes output, "WARNING: a position may still be open"
       assert_equal [1, 0], [@state.count("OrderSend"), @state.count("PositionClose")]
     end
   end

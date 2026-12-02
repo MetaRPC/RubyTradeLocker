@@ -55,7 +55,7 @@ module MetaRPC
 
       # True when the service itself refused the call. False when nobody can tell: the gRPC library or a proxy made the status up.
       def self.refusal?(error)
-        return false unless REFUSALS.include?(error.code)
+        return false unless error.is_a?(GRPC::BadStatus) && REFUSALS.include?(error.code)
 
         detail = error.details.to_s.strip
         return true if detail.match?(REASON)
@@ -63,20 +63,6 @@ module MetaRPC
         !detail.empty? && error.code != CODES::RESOURCE_EXHAUSTED && !detail.match?(MADE_UP)
       end
     end
-
-    # Tells whether a method is being left against its will: by an exception or a throw from outside.
-    #
-    # Timeout.timeout of Ruby 3.2 leaves with a throw, which no rescue sees, so such places use ensure. A thread that is being
-    # killed is left alone.
-    module Interrupted
-      def self.killed? = Thread.current.status == "aborting"
-
-      # An error for a throw, which has none of its own.
-      def self.error(cause = $!) # rubocop:disable Style/SpecialGlobalVars
-        cause || ApiException.new("CANCELLED", "the caller ended the call before it was answered", GRPC::Core::StatusCodes::CANCELLED)
-      end
-    end
-    private_constant :Interrupted
 
     # A trading call lost its answer. The trade may or may not have happened. It was NOT sent again.
     #
@@ -86,14 +72,76 @@ module MetaRPC
 
       attr_reader :operation
 
-      def initialize(operation, client_request_id, status_code, connection_id = "")
+      # What a helper knew when it was stopped: the CloseResults of close_all, or the MarketResult of buy_market_and_wait. Else nil.
+      attr_accessor :results
+
+      def initialize(operation, client_request_id, status_code, connection_id = "", by_caller: false)
         super(OUTCOME_UNKNOWN,
               "#{OUTCOME_UNKNOWN}: #{operation} #{client_request_id} lost its answer (#{STATUS_NAMES.fetch(status_code, status_code)}); " \
               "it may or may not have been executed and was not sent again.", status_code)
         @operation = operation
+        @by_caller = by_caller
         self.client_request_id = client_request_id
         self.connection_id = connection_id
       end
+
+      # True when the program itself ended the call, for example with Timeout.timeout.
+      def by_caller? = @by_caller
     end
+
+    # The account object was closed, or it is used in another process than the one that made it. Nothing was sent.
+    class ClosedError < RuntimeError
+    end
+
+    # Mixed into an Interrupt, SystemExit, signal or other stop of the program that arrived after a trade was sent.
+    # The stop goes on as it is; trade_outcome says which trade was on its way (its results holds what a helper knew).
+    module StoppedTrade
+      attr_accessor :trade_outcome
+    end
+
+    # Watches code that has sent a trade: whatever ends it from outside, the request id is not lost and the stop is not swallowed.
+    #
+    # Timeout.timeout of Ruby 3.2 leaves with a throw, which no rescue sees, so this uses ensure as well.
+    # A thread that is being killed is left alone.
+    module Watched
+      # outcome makes the TradeOutcomeUnknown, or gives nil when no trade was sent yet.
+      def self.run(outcome)
+        done = false
+        value = yield
+        done = true
+        value
+      rescue ApiException
+        done = true
+        raise
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        done = true
+        tell(outcome.call, e)
+        raise
+      ensure
+        tell(outcome.call, nil) unless done || Thread.current.status == "aborting"
+      end
+
+      # A stop of the program or the thread, not an ordinary error and not Timeout.timeout.
+      def self.stop?(error)
+        !error.nil? && !error.is_a?(StandardError) && error.class.name != "Timeout::ExitException"
+      end
+
+      def self.tell(lost, error)
+        return if lost.nil?
+
+        unless stop?(error)
+          cause = error || ApiException.new("CANCELLED", "the caller ended the call before it was answered", GRPC::Core::StatusCodes::CANCELLED)
+          raise lost, cause: cause
+        end
+        if error.is_a?(StoppedTrade)
+          error.trade_outcome.results = lost.results if lost.results
+        else
+          error.extend(StoppedTrade)
+          error.trade_outcome = lost
+        end
+      end
+      private_class_method :tell
+    end
+    private_constant :Watched
   end
 end

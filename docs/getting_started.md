@@ -48,6 +48,10 @@ Connecting again opens another connection and does not close the earlier one. `a
 
 `connect` and the sign-in calls are never repeated by the SDK. If the answer of `connect` is lost, call it again with the same account:
 the SDK chose the id itself, so the same connection is opened and not a second one.
+The tried id stays in `connection_ids`, because that connection may be open. The exception has it as `connection_id`.
+
+If you use your own id again for **another** account, operations and streams that began before end with `CONNECTION_REPLACED`.
+After a `fork`, make a new account object in the new process.
 
 ## First read
 
@@ -62,10 +66,15 @@ puts MetaRPC::TradeLocker.to_decimal(summary.balance)&.to_s("F"), summary.curren
 begin
   # your work
 ensure
-  account.connection_ids.each { |id| account.disconnect(id) }
+  failed = account.disconnect_all
+  warn "#{failed.size} connection(s) may still be open and cost money" unless failed.empty?
   account.close
 end
 ```
+
+`disconnect_all` tries every connection, goes on after an error, and returns the ids that could not be closed.
+Ruby runs `ensure` also after Ctrl+C and a normal stop (SIGTERM), but not after a hard kill.
+`disconnect` takes 10 seconds at most and is not cut off by a `Timeout` or `Thread#raise`.
 
 `disconnect` closes the connection and stops its cost. Open positions and orders stay at the broker.
 `close` only closes the network channel and ends the streams. The connection goes on and costs money.

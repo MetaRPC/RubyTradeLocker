@@ -57,11 +57,30 @@ You get `TradeOutcomeUnknown`:
 * after the statuses `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `UNKNOWN`, `INTERNAL`, `CANCELLED` and `DATA_LOSS`
 * when the service answers without a command
 * when a broken link or a proxy answered instead of the service, whatever the status is
-* when `Timeout.timeout`, `Thread#raise` or Ctrl+C interrupts the call while the order is on its way,
-  so you see it instead of `Timeout::Error` or `Interrupt`. Only `Thread#kill` ends the thread without an error.
-  `close_all` and `buy_market_and_wait` return what they know so far instead.
+* when `Timeout.timeout` or an error from another thread (`Thread#raise`) ends the call while the order is on its way,
+  so you see it instead of `Timeout::Error`. `lost.by_caller?` is then true
+* when that happens in `close_all` or `buy_market_and_wait` after a trade was sent. `lost.results` holds what they knew
+* when you close the account object while such a helper is running
 
+## Stopping a program
+
+Ctrl+C, a signal, `exit` and other stops are never turned into an ordinary result. They go on as they are,
+so a loop with `rescue => e` really ends and no more trades are sent. When a trade was on its way, the stop tells you which one:
+
+```ruby
+begin
+  loop { sugar.buy_market_and_wait("EURUSD", 1000) }
+rescue MetaRPC::TradeLocker::StoppedTrade => stop # an Interrupt, SystemExit or signal that came during a trade
+  lost = stop.trade_outcome
+  puts "#{lost.operation} #{lost.client_request_id} may have been executed", lost.results.inspect
+  raise
+end
+```
+
+`Thread#kill` ends a thread without any error, so nothing can be told then.
 Set `client_request_id` yourself when you want to look a trade up in every case.
+
+Never send a close again when you do not know what became of it. Read the positions first.
 
 ## Request ids
 

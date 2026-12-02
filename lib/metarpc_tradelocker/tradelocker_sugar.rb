@@ -5,27 +5,41 @@ require_relative "tradelocker_service"
 
 module MetaRPC
   module TradeLocker
+    # Lets a result be copied to another process with its messages.
+    module PortableResult
+      def marshal_dump = to_a.map { |value| value.is_a?(Google::Protobuf::MessageExts) ? [:message, value.class, value.class.encode(value)] : value }
+
+      def marshal_load(values)
+        values.each_with_index do |value, i|
+          self[i] = value.is_a?(Array) && value[0] == :message ? value[1].decode(value[2]) : value
+        end
+      end
+    end
+    private_constant :PortableResult
+
     # What became of one position in close_all.
     #
     # attempted: false means that nothing was sent for it. command: the answer, or nil. error: what went wrong, or nil.
     CloseResult = Struct.new(:position_id, :client_request_id, :attempted, :command, :error) do
+      include PortableResult
+
       # Nobody knows yet whether the position was closed.
       def unknown? = error.is_a?(TradeOutcomeUnknown) || command&.state == :EXECUTION_UNKNOWN
     end
 
     # What buy_market_and_wait and sell_market_and_wait found.
     #
-    # command: the last answer of the trade. position: the open position, or nil. candidates: several positions that could be it.
+    # command: the last answer of the trade. position: the position of the trade, or nil. origin: :new, or :existed when the position
+    # was open before and this trade changed it (a netting account). candidates: several positions that could be it.
     # checked: the open positions could be read. error: what went wrong after the trade was sent, or nil.
-    MarketResult = Struct.new(:command, :position, :size_before, :candidates, :checked, :error) do
+    MarketResult = Struct.new(:command, :position, :origin, :filled, :candidates, :checked, :error) do
+      include PortableResult
+
       # The id of the position that was found, or nil.
       def position_id = position&.id
 
-      # The real size of the position in units, or nil when there is none.
+      # The real size of the whole position in units, or nil when there is none. Units that were there before are part of it.
       def size = position && TradeLocker.to_decimal(position.quantity)
-
-      # How much this trade added to the position, in units, or nil when there is none.
-      def filled = size && (size - (size_before || 0))
 
       # A warning for the user, or nil when a position was found.
       def warning
@@ -49,6 +63,10 @@ module MetaRPC
         @service = service.is_a?(TradeLockerAccount) ? TradeLockerService.new(service) : service
       end
 
+      # Without the connection ids.
+      def inspect = "#<#{self.class.name} #{service.inspect}>"
+      alias to_s inspect
+
       # Buys at market. The answer may say only SUBMITTED: use buy_market_and_wait, or Service#wait_for_result.
       def buy_market(symbol, units, client_request_id: nil)
         service.order(symbol, "buy", "market", units, client_request_id: client_request_id)
@@ -60,7 +78,11 @@ module MetaRPC
       end
 
       # Buys at market, waits until the command is finished and finds the open position. Returns a MarketResult with its real size.
-      # A lost answer raises TradeOutcomeUnknown. After an answer nothing is raised any more: see MarketResult#error and #warning.
+      # filled is what this trade added, when that can be told. An account that nets positions changes an older position: see origin.
+      #
+      # A lost answer raises TradeOutcomeUnknown. An error of the service after the answer is in MarketResult#error.
+      # When you stop it after the order was sent, the stop goes on: Timeout gives TradeOutcomeUnknown with results = [MarketResult],
+      # and Ctrl+C, a signal or exit goes on as it is with trade_outcome (see StoppedTrade).
       def buy_market_and_wait(symbol, units, timeout: 45, client_request_id: nil)
         market_and_wait(symbol, "buy", units, timeout, client_request_id)
       end
@@ -112,7 +134,7 @@ module MetaRPC
       # It raises an ApiException with the code POSITION_NOT_FOUND, and sends nothing, when there is no such position.
       def close(position_id, units = nil, client_request_id: nil)
         checked(position_id)
-        used = service.account.id
+        used = service.account.lease
         request_id = service.account.class.request_id(client_request_id)
         quantity = units.nil? ? size_of(position_id, used) : positive(units)
         send_close(position_id, quantity, request_id, used)
@@ -122,69 +144,85 @@ module MetaRPC
       end
 
       # Closes every open position (of one symbol when given), one after another. Returns one CloseResult per position and yields it
-      # as soon as it is known. Nothing is raised once the positions were read, so no earlier result is ever lost.
+      # as soon as it is known.
       #
       # It goes on after a refused close. It stops when nobody can tell what became of a close; the positions after it then have
       # attempted = false. Check the state of every command: COMPLETED means "processing finished", so read the positions again.
+      #
+      # When you stop it, the stop goes on and nothing more is sent: Timeout gives TradeOutcomeUnknown with results, and Ctrl+C, a
+      # signal or exit goes on as it is with trade_outcome.results (see StoppedTrade).
       def close_all(symbol = nil)
-        used = service.account.id
+        used = service.account.lease
         positions = service.positions(symbol, connection_id: used)
         results = positions.map { |position| CloseResult.new(position.id, nil, false, nil, nil) }
-        stopped = finished = own_code = false
-        begin
+        stopped = own_code = false
+        outcome = -> { own_code ? nil : stopped_close(results, used) }
+        Watched.run(outcome) do
           results.zip(positions) do |result, position|
             close_one(result, position, used) unless stopped
-            stopped ||= result.unknown? || !(result.error.nil? || result.error.is_a?(ApiException))
+            stopped ||= result.unknown?
             own_code = true
             yield result if block_given?
             own_code = false
           end
-          finished = true
           results
-        ensure
-          # A timeout or Ctrl+C between two closes: the results so far are returned, not lost. The caller's own block is left alone.
-          return results unless finished || own_code || Interrupted.killed? # rubocop:disable Lint/EnsureReturn
         end
+      rescue TradeOutcomeUnknown => e
+        e.results ||= results
+        raise
       end
 
       private
 
       def market_and_wait(symbol, side, units, timeout, client_request_id)
-        used = service.account.id
-        before = service.account.opened_orders(connection_id: used).positions.to_h { |p| [p.id, p.quantity&.value] }
+        account = service.account
+        account.class.seconds(timeout, "timeout", 0..3600)
+        used = account.lease
+        request_id = account.class.request_id(client_request_id)
+        before = account.opened_orders(connection_id: used).positions.to_h { |p| [p.id, p] }
         symbol_id = service.symbol(symbol, connection_id: used).id
-        result = MarketResult.new(nil, nil, nil, [], false, nil)
-        result.command = service.order(symbol, side, "market", units, client_request_id: client_request_id, connection_id: used)
-        wait_and_find(result, before, symbol_id, side, used, timeout)
-      end
-
-      # The order was answered. From here on the result is always returned, so its request id is not lost.
-      def wait_and_find(result, before, symbol_id, side, connection_id, timeout)
-        finished = false
-        begin
-          result.command = service.wait_for_result(result.command, timeout: timeout, connection_id: connection_id)
-        rescue ApiException => e
-          result.error = e
-        end
-        find_position(result, before, symbol_id, side, connection_id)
-        finished = true
-        result
-      ensure
-        unless finished || Interrupted.killed?
-          result.error = Interrupted.error
-          return result # rubocop:disable Lint/EnsureReturn
+        result = MarketResult.new(nil, nil, nil, nil, [], false, nil)
+        outcome = -> { stopped_order(result, request_id, used) }
+        Watched.run(outcome) do
+          result.command = service.order(symbol, side, "market", units, client_request_id: request_id, connection_id: used)
+          begin
+            result.command = service.wait_for_result(result.command, timeout: timeout, connection_id: used)
+          rescue ApiException => e
+            result.error = e
+          end
+          find_position(result, before, symbol_id, side, used)
+          result
         end
       end
 
-      # The position list may come a moment after the command.
-      def find_position(result, before, symbol_id, side, connection_id)
+      def stopped_order(result, request_id, used)
+        return nil if service.account.sent_trade("OrderSend", request_id, used.id).nil?
+
+        TradeOutcomeUnknown.new("OrderSend", request_id, GRPC::Core::StatusCodes::CANCELLED, used.id, by_caller: true)
+                           .tap { |lost| lost.results = [result] if result.command }
+      end
+
+      def stopped_close(results, used)
+        last = results.reverse.find(&:attempted)
+        return nil if last.nil?
+
+        TradeOutcomeUnknown.new("PositionClose", last.client_request_id, GRPC::Core::StatusCodes::CANCELLED, used.id, by_caller: true)
+                           .tap { |lost| lost.results = results }
+      end
+
+      # The position list may come a moment after the command. All tries together take 10 seconds at most.
+      def find_position(result, before, symbol_id, side, used)
         return result.checked = true if %i[REJECTED EXPIRED_BEFORE_DISPATCH].include?(result.command.state)
 
+        stop_at = now + 10
         tries = 8
         tries.times do |attempt|
           sleep(0.5) if attempt.positive?
+          left = stop_at - now
+          break if left <= 0
+
           begin
-            positions = service.account.opened_orders(connection_id: connection_id).positions.to_a
+            positions = service.account.opened_orders(connection_id: used, timeout: [left, 0.5].max).positions.to_a
           rescue ApiException => e
             result.error ||= e
             next
@@ -200,34 +238,35 @@ module MetaRPC
         wanted = result.command.position_id
         result.position = positions.find { |p| p.id == wanted }
         if result.position.nil? && (wanted.empty? || last_try)
-          changed = positions.select { |p| p.symbol_id == symbol_id && p.side == side && before[p.id] != p.quantity&.value }
+          changed = positions.select { |p| p.symbol_id == symbol_id && p.side == side && before[p.id]&.quantity&.value != p.quantity&.value }
           changed.size == 1 ? result.position = changed.first : result.candidates = changed
         end
-        result.size_before = TradeLocker.to_decimal(PB::DecimalValue.new(value: before[result.position.id])) if result.position && before[result.position.id]
+        tell_origin(result, before[result.position.id], side) if result.position
       end
 
-      def close_one(result, position, connection_id)
-        finished = false
+      # What this trade added can be told only when the position is, and was, on the side of the trade.
+      def tell_origin(result, older, side)
+        result.origin = older.nil? ? :new : :existed
+        return if result.size.nil? || result.position.side != side || (older && older.side != side)
+
+        was = older.nil? ? 0 : TradeLocker.to_decimal(older.quantity)
+        result.filled = result.size - was unless was.nil? || result.size < was
+      end
+
+      def close_one(result, position, used)
         result.client_request_id = service.account.class.request_id
-        result.command = send_close(position.id, whole(position), result.client_request_id, connection_id)
-        finished = true
+        result.command = send_close(position.id, whole(position), result.client_request_id, used)
       rescue ApiException => e
-        finished = true
         result.error = e
+        raise if e.is_a?(TradeOutcomeUnknown) && e.by_caller?
+      rescue StoppedTrade => e
+        result.error = e.trade_outcome
+        raise
       ensure
-        result.attempted = !service.account.sent_trade(result.client_request_id).nil?
-        result.error ||= unfinished(result, connection_id) unless finished || result.command || Interrupted.killed?
+        result.attempted = !service.account.sent_trade("PositionClose", result.client_request_id, used.id).nil?
       end
 
-      # A timeout or Ctrl+C just before or after the call itself.
-      def unfinished(result, connection_id)
-        cause = Interrupted.error
-        return cause unless result.attempted
-
-        raise TradeOutcomeUnknown.new("PositionClose", result.client_request_id, GRPC::Core::StatusCodes::CANCELLED, connection_id), cause: cause
-      rescue TradeOutcomeUnknown => e
-        e
-      end
+      def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
       def size_of(position_id, connection_id)
         position = service.positions(connection_id: connection_id).find { |p| p.id == position_id }

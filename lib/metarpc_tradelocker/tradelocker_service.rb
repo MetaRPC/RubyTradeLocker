@@ -17,9 +17,10 @@ module MetaRPC
       FINAL = %i[COMPLETED REJECTED EXPIRED_BEFORE_DISPATCH].freeze
       RESTING = %w[limit stop].freeze
       NO_RECORD_AFTER = 5
+      WAITS = 0..3600
       MONTH_MS = 31 * 24 * 60 * 60 * 1000
       CODES = GRPC::Core::StatusCodes
-      private_constant :FINAL, :RESTING, :NO_RECORD_AFTER, :MONTH_MS, :CODES
+      private_constant :FINAL, :RESTING, :NO_RECORD_AFTER, :WAITS, :MONTH_MS, :CODES
 
       # The instruments of one connection.
       class SymbolList
@@ -53,6 +54,10 @@ module MetaRPC
         @lists = {}
       end
 
+      # Without the connection ids.
+      def inspect = "#<#{self.class.name} #{account.inspect}>"
+      alias to_s inspect
+
       # Account balance, or nil when not available.
       def balance(connection_id: nil) = TradeLocker.to_decimal(account.account_summary(connection_id: connection_id).balance)
 
@@ -77,14 +82,14 @@ module MetaRPC
 
       # Bid and ask of a symbol.
       def quote(symbol, connection_id: nil)
-        used = connection_id || account.id
+        used = account.lease(connection_id)
         q = account.quote(symbol(symbol, connection_id: used).id, connection_id: used)
         BidAsk.new(TradeLocker.to_decimal(q.bid), TradeLocker.to_decimal(q.ask))
       end
 
       # Open positions, all or of one symbol.
       def positions(symbol = nil, connection_id: nil)
-        used = connection_id || account.id
+        used = account.lease(connection_id)
         symbol_id = symbol(symbol, connection_id: used).id unless symbol.nil?
         everything = account.opened_orders(connection_id: used).positions.to_a
         symbol.nil? ? everything : everything.select { |position| position.symbol_id == symbol_id }
@@ -100,7 +105,7 @@ module MetaRPC
       # Price bars between two times (Time, or milliseconds), at most 31 days. limit: 1 to 1000. Check has_more.
       def bars(symbol, period, from, to = Time.now, limit: 1000, connection_id: nil)
         from_ms, to_ms = range(from, to, limit)
-        used = connection_id || account.id
+        used = account.lease(connection_id)
         symbol_id = symbol(symbol, connection_id: used).id
         account.bars(PB::BarsRequest.new(symbol_id: symbol_id, period: period.to_s, from_ms: from_ms, to_ms: to_ms, limit: limit), connection_id: used)
       end
@@ -115,7 +120,7 @@ module MetaRPC
         raise ArgumentError, "price is required for limit and stop orders" if type != "market" && price.nil?
         raise ArgumentError, "a market order has no price" if type == "market" && !price.nil?
 
-        used = connection_id || account.id
+        used = account.lease(connection_id)
         request_id = account.class.request_id(client_request_id)
         request = PB::PlaceOrderRequest.new(client_request_id: request_id, side: side, type: type, quantity: positive(quantity),
                                             price: optional(price), stop_loss: optional(stop_loss), take_profit: optional(take_profit))
@@ -133,9 +138,13 @@ module MetaRPC
       # Give it a Command, or an operation and a request id. It asks on the connection that sent the trade and keeps asking through
       # short outages. A limit or stop order rests at the broker, so for those it returns as soon as the order id is known.
       # When the time is over it returns the last command it saw, whatever its state: read the state.
+      #
+      # When one request id was sent on several connections and nothing tells which one is meant, it raises AMBIGUOUS_REQUEST_ID.
       def wait_for_result(command, client_request_id = nil, timeout: 45, connection_id: nil)
+        account.class.seconds(timeout, "timeout", WAITS)
         operation, request_id, last = command.is_a?(PB::Command) ? [command.operation, command.client_request_id, command] : [command, client_request_id, nil]
-        found, error = poll(operation, request_id, connection_id || connection_of(request_id), last, timeout)
+        used = account.lease(connection_id || account.connection_of(command, client_request_id)).id
+        found, error = poll(operation, request_id, used, last, timeout)
         return found unless found.nil?
 
         raise error
@@ -147,12 +156,15 @@ module MetaRPC
       # Returns nil when the service has no record of it on that connection. That alone does not prove that nothing happened:
       # check the open positions. When the service cannot be asked in time it raises the original TradeOutcomeUnknown again.
       def resolve_outcome(lost, timeout: 45, connection_id: nil)
+        account.class.seconds(timeout, "timeout", WAITS)
         return wait_for_result(lost, timeout: timeout, connection_id: connection_id) if lost.is_a?(PB::Command)
 
-        used = [connection_id, lost.connection_id, account.id].find { |id| !id.to_s.empty? }.to_s
         begin
-          found, error = poll(lost.operation, lost.client_request_id, used, nil, timeout, no_record_after: NO_RECORD_AFTER)
-        rescue ApiException
+          used = [connection_id, lost.connection_id].find { |id| !id.to_s.empty? } || account.connection_of(lost.operation, lost.client_request_id) || account.id
+          found, error = poll(lost.operation, lost.client_request_id, account.lease(used.to_s).id, nil, timeout, no_record_after: NO_RECORD_AFTER)
+        rescue ApiException, ClosedError => e
+          raise if e.is_a?(ApiException) && e.code == "AMBIGUOUS_REQUEST_ID"
+
           raise lost
         end
         return found if found
@@ -164,8 +176,8 @@ module MetaRPC
       private
 
       def find(text, connection_id)
-        used = connection_id || account.id
-        known = @lists[used]
+        used = account.lease(connection_id)
+        known = known_list(used)
         found = yield known if known
         return found if found
 
@@ -176,21 +188,25 @@ module MetaRPC
         raise ApiException.new("SYMBOL_NOT_FOUND", "SYMBOL_NOT_FOUND: #{text}", CODES::NOT_FOUND)
       end
 
-      # Symbol ids belong to one connection: another broker uses the same id for another instrument.
-      def load(connection_id)
-        list = SymbolList.new(account.symbols(connection_id: connection_id).instruments.to_a)
-        @lists[connection_id] = list unless list.empty?
-        list
+      # Symbol ids belong to one connection, one account and one connect: the same id is another instrument elsewhere.
+      def known_list(used)
+        era, list = @lists[used.id]
+        list if era == account.list_era(used.id)
       end
 
-      def connection_of(request_id) = account.sent_trade(request_id)&.connection_id || account.id
+      def load(used)
+        era = account.list_era(used.id)
+        list = SymbolList.new(account.symbols(connection_id: used).instruments.to_a)
+        @lists[used.id] = [era, list] unless list.empty?
+        list
+      end
 
       # Asks until the command is finished or the time is over. Returns the last command and the last error; one of them may be nil.
       def poll(operation, request_id, connection_id, last, timeout, no_record_after: nil)
         stop_at = now + timeout
         wait = last.nil? ? 0 : 0.25
         missing_since = error = nil
-        until finished?(last, operation, request_id, connection_id)
+        until finished?(last, operation, request_id, connection_id, stop_at)
           left = stop_at - now
           break if left <= 0 && (last || error)
 
@@ -214,22 +230,23 @@ module MetaRPC
         [last, error]
       end
 
-      def finished?(command, operation, request_id, connection_id)
+      def finished?(command, operation, request_id, connection_id, stop_at)
         return false if command.nil?
         return true if FINAL.include?(command.state)
 
-        command.state == :SUBMITTED && operation == "OrderSend" && !command.order_id.empty? && resting?(command, request_id, connection_id)
+        command.state == :SUBMITTED && operation == "OrderSend" && !command.order_id.empty? && resting?(command, request_id, connection_id, stop_at)
       end
 
       # Whether it is a limit or stop order.
-      def resting?(command, request_id, connection_id)
-        sent = account.sent_trade(request_id)
-        return sent.resting if sent
+      def resting?(command, request_id, connection_id, stop_at)
+        sent = account.sent_trade("OrderSend", request_id, connection_id)
+        return sent == :resting if sent
 
         type = command.confirmed_order&.type.to_s
         return RESTING.include?(type) unless type.empty?
 
-        account.opened_orders(connection_id: connection_id).orders.any? { |order| order.id == command.order_id && RESTING.include?(order.type) }
+        left = [[stop_at - now, account.call_timeout].min, 0.5].max
+        account.opened_orders(connection_id: connection_id, timeout: left).orders.any? { |order| order.id == command.order_id && RESTING.include?(order.type) }
       rescue ApiException
         false
       end

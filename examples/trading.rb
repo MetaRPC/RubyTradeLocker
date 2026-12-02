@@ -1,51 +1,115 @@
 # frozen_string_literal: true
 
 # Opens the smallest EURUSD position on a DEMO account, protects it and closes it. Run: ruby examples/trading.rb
+#
+# Ctrl+C before the buy: nothing is bought. After the buy: it tries once to close. Either way it disconnects.
 require_relative "sign_in"
 
-module Trading
+class Trading
+  SDK = MetaRPC::TradeLocker
   STATES = {
     ACCEPTED: "the service has it", DISPATCHING: "it is being sent to the broker", SUBMITTED: "the broker has it, the result is not known yet",
     COMPLETED: "processing finished (read the position to see how much was filled)", REJECTED: "refused",
     EXPIRED_BEFORE_DISPATCH: "never sent to the broker", EXECUTION_UNKNOWN: "nobody knows, check your positions"
   }.freeze
 
-  def self.run(account)
-    service = MetaRPC::TradeLocker::TradeLockerService.new(account)
-    sugar = MetaRPC::TradeLocker::TradeLockerSugar.new(service)
-    instrument = service.symbol("EURUSD")
-    units = MetaRPC::TradeLocker.to_decimal(instrument.min_quantity) || 1000
+  def self.run(account) = new(account).run
 
-    result = sugar.buy_market_and_wait("EURUSD", units)
-    say("buy", result.command)
-    if result.position.nil?
-      puts "WARNING: no position was found. #{result.warning || 'The order was refused.'}"
+  def initialize(account)
+    @service = SDK::TradeLockerService.new(account)
+    @sugar = SDK::TradeLockerSugar.new(@service)
+    @may_be_open = false   # a position of this program may exist
+    @position_id = nil
+    @units = nil           # what this order bought, when that is known
+    @close_sent = false
+  end
+
+  def run
+    instrument = @service.symbol("EURUSD")
+    unless @service.positions("EURUSD").empty?
+      puts "There is a EURUSD position already. Nothing was bought: on some accounts a new order would change that position."
       return
     end
-    puts "position #{result.position_id} has #{result.size.to_s('F')} units"
-    protect(service, sugar, instrument, result.position_id)
-    close(service, sugar, result.position_id)
-  rescue MetaRPC::TradeLocker::TradeOutcomeUnknown => e
-    # The answer was lost. Ask what happened. Never send the order again blindly.
-    found = service.resolve_outcome(e)
-    puts "WARNING: outcome of #{e.operation}: #{found ? found.state : 'no record'}. Check your open positions."
+    buy(instrument)
+    return unless @position_id
+
+    protect(instrument)
+    close
+  rescue SDK::ApiException => e
+    puts "#{e.code}: #{e.message}"
+    settle_lost(e) if e.is_a?(SDK::TradeOutcomeUnknown)
+  ensure
+    finish
   end
 
-  # A stop loss 10 % below the price.
-  def self.protect(service, sugar, instrument, position_id)
-    bid = service.quote(instrument.name).bid
+  private
+
+  def buy(instrument)
+    units = SDK.to_decimal(instrument.min_quantity) || 1000
+    @may_be_open = true
+    result = @sugar.buy_market_and_wait("EURUSD", units)
+    say("buy", result.command)
+    @may_be_open = false if %i[REJECTED EXPIRED_BEFORE_DISPATCH].include?(result.command.state)
+    if result.position.nil?
+      puts "No position was found. #{result.warning}"
+    elsif result.origin != :new
+      puts "The order changed an older position. It is left alone."
+    else
+      @position_id = result.position_id
+      @units = result.filled
+      puts "position #{@position_id} has #{result.size.to_s('F')} units"
+    end
+  end
+
+  # A stop loss 10 % below the price. When it is refused, the position is still closed.
+  def protect(instrument)
+    bid = @service.quote(instrument.name).bid
     return puts("no price, so no stop loss was set") if bid.nil?
 
-    say("protect", service.wait_for_result(sugar.protect(position_id, stop_loss: (bid * BigDecimal("0.9")).round(instrument.digits))))
+    say("protect", @service.wait_for_result(@sugar.protect(@position_id, stop_loss: (bid * BigDecimal("0.9")).round(instrument.digits))))
+  rescue SDK::ApiException => e
+    puts "protect: #{e.code}. Closing the position."
   end
 
-  def self.close(service, sugar, position_id)
-    say("close", service.wait_for_result(sugar.close(position_id)))
-    open = service.positions.any? { |position| position.id == position_id }
-    puts(open ? "WARNING: the position is still open. Check your account." : "The position is closed.")
+  # Sent once and never again, also when nobody knows what became of it.
+  def close
+    return if @close_sent
+
+    @close_sent = true
+    command = @service.wait_for_result(@sugar.close(@position_id, @units))
+    say("close", command)
+    return unless %i[COMPLETED SUBMITTED].include?(command.state)
+
+    10.times do
+      break @may_be_open = false if @service.positions.none? { |position| position.id == @position_id }
+
+      sleep(0.5)
+    end
+    puts "The position is closed." unless @may_be_open
   end
 
-  def self.say(what, command)
+  # The answer was lost. Ask what happened. Never send the order again blindly.
+  def settle_lost(lost)
+    found = @service.resolve_outcome(lost, timeout: 15)
+    puts "outcome of #{lost.operation}: #{found ? found.state : 'no record'}"
+  rescue SDK::ApiException => e
+    puts "outcome of #{lost.operation}: #{e.code}"
+  end
+
+  # Runs on every way out, also after Ctrl+C: try once to close, then warn when a position may be left.
+  def finish
+    if @may_be_open && @position_id && !@close_sent
+      begin
+        close
+      rescue SDK::ApiException => e
+        puts "close: #{e.code}"
+      end
+    end
+  ensure
+    puts "WARNING: #{@position_id ? "position #{@position_id}" : 'a position'} may still be open. Check your account." if @may_be_open
+  end
+
+  def say(what, command)
     puts "#{what}: #{command.state}, #{STATES.fetch(command.state, 'a state this version does not know')} #{command.error_code}".strip
   end
 end

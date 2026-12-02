@@ -12,6 +12,8 @@ The low layer. One method per API call. Messages are in `MetaRPC::TradeLocker::P
 | `connect_by_token` | checks the connection |
 | `reconnect(force:)` | repairs the broker link |
 | `disconnect(connection_id)` | closes a connection, the current one when none is named |
+| `disconnect_all` | closes all of them; returns the ids that could not be closed |
+| `connection_of(command)` | the connection a trade was sent on |
 | `close` | ends the streams and closes the network channel only; the connection goes on |
 | `get_capabilities` | what the service supports; needs no connection |
 | `account_summary` | balance, equity, margin, profit |
@@ -40,6 +42,16 @@ Reads are tried up to three times when the service is briefly unavailable (statu
 Every method takes `connection_id:`. Without it the call uses the connection that was current when it began, for all its steps and retries.
 Connecting another account meanwhile never moves a running call, stream or helper.
 `get_command` asks on the connection that sent the trade, when this object sent it.
+If one request id was sent on several connections and you do not say which, you get `AMBIGUOUS_REQUEST_ID`.
+
+## Limits
+
+`call_timeout` (0.1 to 600 seconds, normally 30) covers one call with all its tries. `stream_silence` can be 0.1 to 3600 seconds.
+Other values raise `ArgumentError`.
+
+## Threads
+
+One account object can be used from many threads.
 
 ## Numbers
 

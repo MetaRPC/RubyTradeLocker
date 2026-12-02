@@ -44,3 +44,19 @@ A stream stays on the connection that was current when you made it, also after y
 If you read a stream with an external enumerator (`stream.each.next`), call `cancel` when you are done.
 
 `account.close` ends all streams of the account.
+
+## Slow loops
+
+When your loop is slower than the stream, you get the newest position list, the newest account figures and the newest price of each symbol.
+Older ones are left out, so sequence numbers can skip. `event.timestamp_ms` is the time of an event.
+
+## Ctrl+C
+
+`cancel` also works in a signal handler:
+
+```ruby
+Signal.trap("INT") { stream.cancel }
+stream.each { |event| puts event.sequence }
+```
+
+Other methods of the account use a mutex, which Ruby does not allow in a handler. Start a thread there: `Thread.new { account.disconnect_all }`.

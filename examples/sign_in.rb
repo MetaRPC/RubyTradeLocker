@@ -24,15 +24,14 @@ module SignIn
     disconnect(account) if account
   end
 
-  # An open connection costs money until it is disconnected, so this runs in every case.
+  # An open connection costs money until it is disconnected, so this runs in every case, also after Ctrl+C or a normal stop.
   def self.disconnect(account)
-    account.connection_ids.each do |id|
-      account.disconnect(id)
-    rescue MetaRPC::TradeLocker::ApiException => e
-      warn "WARNING: a connection may still be open and cost money (#{e.code})." unless e.code == "TERMINAL_INSTANCE_NOT_FOUND"
-    end
+    old = %w[INT TERM].to_h { |name| [name, Signal.trap(name) { nil }] } # a second Ctrl+C must not stop the clean-up
+    failed = account.disconnect_all
+    puts "WARNING: #{failed.size} connection(s) may still be open and cost money." unless failed.empty?
   ensure
     account.close
+    old&.each { |name, handler| Signal.trap(name, handler || "DEFAULT") }
   end
 
   def self.sign_in(account)

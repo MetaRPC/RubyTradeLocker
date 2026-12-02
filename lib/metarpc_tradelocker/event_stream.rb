@@ -8,10 +8,65 @@ module MetaRPC
     # Told to on_reconnect before a stream subscribes again. stream: OnQuotes, OnTrade or OnAccount. code: why. error: the ApiException.
     StreamReconnect = Struct.new(:stream, :code, :error)
 
+    # Holds the events that were not read yet. A newer event takes the place of an older one of the same kind, so a slow reader gets
+    # the newest list, figures or price of a symbol and not old ones.
+    class EventBuffer
+      TIMEOUT = Object.new.freeze
+      CLOSED = Object.new.freeze
+
+      def initialize
+        @mutex = Mutex.new
+        @arrived = ConditionVariable.new
+        @waiting = {}
+        @closed = false
+      end
+
+      # False when nobody reads any more.
+      def push(key, item)
+        @mutex.synchronize do
+          return false if @closed
+
+          @waiting[key] = item
+          @arrived.signal
+        end
+        true
+      end
+
+      # The next item, TIMEOUT when nothing arrived in time, or CLOSED.
+      def pop(seconds)
+        until_time = now + seconds
+        @mutex.synchronize do
+          until @closed || !@waiting.empty?
+            left = until_time - now
+            return TIMEOUT if left <= 0
+
+            @arrived.wait(@mutex, left)
+          end
+          @closed ? CLOSED : @waiting.shift[1]
+        end
+      end
+
+      def close
+        @mutex.synchronize do
+          @closed = true
+          @waiting.clear
+          @arrived.broadcast
+        end
+      end
+
+      private
+
+      def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+    private_constant :EventBuffer
+
     # A live stream of events. Read it with each (or any Enumerable method), stop it with cancel.
     #
     # It belongs to the connection that was current when it was made, also after the account connected somewhere else.
     # Leaving the loop with break, return or an exception also ends the stream on the server.
+    #
+    # When your loop is slower than the stream you get the newest position list, the newest account figures and the newest price of
+    # each symbol; older ones are left out, so sequence numbers can skip. timestamp_ms tells the time of an event.
     #
     # The stream opens again by itself after a short outage, when the service ends it normally (it does so on every update) and when
     # nothing arrived for 45 seconds. Event sequence numbers then start again. on_reconnect (when given) is called first with a
@@ -30,15 +85,14 @@ module MetaRPC
       # OnQuotes, OnTrade or OnAccount.
       attr_reader :name
 
-      # Made by TradeLockerAccount; not meant to be called directly. +open+ starts one gRPC operation.
-      def initialize(name, silence, on_reconnect, on_start, on_finish, &open)
+      # Made by TradeLockerAccount; not meant to be called directly. +open+ starts one gRPC operation, +check+ raises when the connection is gone.
+      def initialize(name, silence, on_reconnect, callbacks, &open)
         raise TypeError, "on_reconnect must have a call method" unless on_reconnect.nil? || on_reconnect.respond_to?(:call)
 
         @name = name
         @silence = silence
         @on_reconnect = on_reconnect
-        @on_start = on_start
-        @on_finish = on_finish
+        @callbacks = callbacks
         @open = open
         @mutex = Mutex.new
         @wake = ConditionVariable.new
@@ -56,26 +110,34 @@ module MetaRPC
           run(&block)
           self
         ensure
-          @on_finish.call(self)
+          @callbacks[:finish].call(self)
           @mutex.synchronize { @running = false }
         end
       end
 
-      # Stops the stream for good. Safe from any thread. A running loop ends normally, without an error.
+      # Stops the stream for good. Safe from any thread, also inside a Signal.trap handler. A running loop ends normally, without an error.
       def cancel
-        queue, operation = @mutex.synchronize do
-          @cancelled = true
+        @cancelled = true
+        buffer, operation = @mutex.synchronize do
           @wake.broadcast
-          [@queue, @operation]
+          [@buffer, @operation]
         end
-        queue&.close
+        buffer&.close
         operation&.cancel
+        nil
+      rescue ThreadError
+        # Ruby allows no mutex inside a trap handler.
+        Thread.new { cancel }
         nil
       end
       alias close cancel
 
       # True after cancel.
       def cancelled? = @cancelled
+
+      # Without the API key and the connection id.
+      def inspect = "#<#{self.class.name} #{name}#{' cancelled' if @cancelled}>"
+      alias to_s inspect
 
       private
 
@@ -103,7 +165,7 @@ module MetaRPC
           @running = true
         end
         begin
-          @on_start.call(self)
+          @callbacks[:start].call(self)
         rescue StandardError
           @mutex.synchronize { @running = false }
           raise
@@ -125,34 +187,37 @@ module MetaRPC
 
       # Reads one subscription to its end. Returns why it ended and the error behind it, or nil when it was cancelled.
       def read_once
-        queue = SizedQueue.new(64)
+        buffer = EventBuffer.new
         operation = reader = nil
         @mutex.synchronize do
           return nil if @cancelled
 
-          @queue = queue
+          @buffer = buffer
           @operation = operation = @open.call
         end
-        reader = start_reader(operation, queue)
-        loop_until_lost(queue) { |event| yield event }
+        reader = start_reader(operation, buffer)
+        loop_until_lost(buffer) { |event| yield event }
       ensure
         operation&.cancel
-        queue&.close
+        buffer&.close
         stop(reader)
+        @mutex.synchronize { @buffer = @operation = nil } # they hold the API key and the connection id
       end
 
-      def loop_until_lost(queue)
+      def loop_until_lost(buffer)
         while true
-          item = queue.pop(timeout: @silence)
-          return nil if @cancelled
+          item = buffer.pop(@silence)
+          return nil if @cancelled || item.equal?(EventBuffer::CLOSED)
 
           case item
-          when nil then return [gone("STREAM_SILENT", "nothing arrived for #{@silence} seconds"), nil]
+          when EventBuffer::TIMEOUT then return [gone("STREAM_SILENT", "nothing arrived for #{@silence} seconds"), nil]
           when FINISHED then return [gone("STREAM_ENDED", "the service ended the stream"), nil]
           when GRPC::BadStatus then return [ApiException.from_status(item), item]
           when Google::Protobuf::ParseError then return [ApiException.new("INTERNAL", "the answer of the service could not be read", CODES::INTERNAL), item]
           when Exception then raise item
-          else yield item
+          else
+            @callbacks[:check].call
+            yield item
           end
         end
       end
@@ -162,21 +227,24 @@ module MetaRPC
       end
 
       # gRPC runs on a thread of its own, so an exception thrown into the caller's thread never interrupts it in the middle of its work.
-      def start_reader(operation, queue)
+      def start_reader(operation, buffer)
         Thread.new do
-          Thread.current.report_on_exception = false
           ended = begin
-            operation.execute.each { |event| queue << event }
+            operation.execute.each { |event| break unless buffer.push(key_of(event), event) }
             FINISHED
           rescue StandardError => e
             e
           end
-          begin
-            queue << ended
-          rescue ClosedQueueError
-            nil # nobody reads any more
-          end
+          buffer.push(FINISHED, ended)
         end
+      end
+
+      def key_of(event)
+        return [:quote, event.quote.symbol_id] if event.quote
+        return :snapshot if event.snapshot
+        return :account if event.account
+
+        [:kind, event.kind]
       end
 
       def stop(reader)
@@ -190,7 +258,7 @@ module MetaRPC
             left = until_time - now
             break if left <= 0
 
-            @wake.wait(@mutex, left)
+            @wake.wait(@mutex, [left, 0.5].min)
           end
         end
       end
