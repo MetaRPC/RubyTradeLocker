@@ -45,7 +45,8 @@ ensure
 end
 ```
 
-Ruby runs the `ensure` part also after Ctrl+C and a normal stop (SIGTERM), so the connection is closed. It does not run after a hard kill.
+Ruby runs the `ensure` part also after Ctrl+C, a normal stop (SIGTERM) and a closed terminal (SIGHUP), so the connection is closed.
+A second Ctrl+C does not cut off `disconnect_all`. Nothing runs after a hard kill.
 
 Keep passwords and keys out of your source files.
 
@@ -67,7 +68,7 @@ bundle exec ruby examples/quickstart.rb
 
 They let you choose a demo account, refuse live ones and always disconnect.
 **Ctrl+C in `trading.rb`:** before the buy, nothing is bought. After the buy, it tries once to close the position.
-If a position or a connection may be left open, it prints a `WARNING`. They read `MRPC_API_KEY` and
+If a position or a connection may be left open, it prints a `WARNING`. A closed output (`| head`) or terminal does not stop that. They read `MRPC_API_KEY` and
 `TRADELOCKER_EMAIL`, `TRADELOCKER_PASSWORD`, `TRADELOCKER_SERVER`.
 
 ## Three layers

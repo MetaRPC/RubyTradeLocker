@@ -14,6 +14,8 @@ module MetaRPC
     # Every method uses one connection from start to end: the one named with connection_id:, else the one that was current
     # when the method began.
     class TradeLockerService
+      include Discreet
+
       FINAL = %i[COMPLETED REJECTED EXPIRED_BEFORE_DISPATCH].freeze
       RESTING = %w[limit stop].freeze
       NO_RECORD_AFTER = 5
@@ -56,7 +58,6 @@ module MetaRPC
 
       # Without the connection ids.
       def inspect = "#<#{self.class.name} #{account.inspect}>"
-      alias to_s inspect
 
       # Account balance, or nil when not available.
       def balance(connection_id: nil) = TradeLocker.to_decimal(account.account_summary(connection_id: connection_id).balance)
@@ -165,7 +166,7 @@ module MetaRPC
         rescue ApiException, ClosedError => e
           raise if e.is_a?(ApiException) && e.code == "AMBIGUOUS_REQUEST_ID"
 
-          raise lost
+          raise lost, cause: e # the question was refused, not the order
         end
         return found if found
         raise lost unless no_record?(error)
@@ -255,7 +256,9 @@ module MetaRPC
       def passing?(error)
         return true if [CODES::UNAVAILABLE, CODES::DEADLINE_EXCEEDED, CODES::RESOURCE_EXHAUSTED].include?(error.status_code) || error.code == "RATE_LIMITED"
 
-        [CODES::INTERNAL, CODES::UNKNOWN, CODES::CANCELLED].include?(error.status_code) && !error.reason?
+        return true if [CODES::INTERNAL, CODES::UNKNOWN, CODES::CANCELLED].include?(error.status_code) && !error.reason?
+
+        error.cause.is_a?(GRPC::BadStatus) && !ApiException.refusal?(error.cause) # made up by the network
       end
 
       def no_record?(error)

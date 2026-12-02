@@ -20,7 +20,7 @@ module Fake
   class State
     attr_accessor :fail_reads, :fail_streams, :end_streams, :positions, :fail_all, :trade_failure, :trade_detail, :trade_delay, :trade_state, :command_state,
                   :command_missing, :connect_without_id, :symbols_of, :symbols_delay, :stream_failure, :silent_streams, :commands, :fail_commands,
-                  :position_after_trade, :connects, :disconnect_unknown, :disconnect_broken, :disconnects, :fail_quotes, :connect_failure
+                  :position_after_trade, :connects, :disconnect_unknown, :disconnect_broken, :disconnects, :fail_quotes, :connect_failure, :token_account
     attr_reader :metadata, :requests, :started, :streams_ended
 
     def initialize
@@ -120,7 +120,7 @@ module Fake
 
     def connect_by_token(request, call)
       @state.saw("ConnectByToken", request, call)
-      PB::ConnectionReply.new(data: PB::ConnectionData.new(id: CONNECTION_ID))
+      PB::ConnectionReply.new(data: PB::ConnectionData.new(id: CONNECTION_ID, account_id: @state.token_account.to_s))
     end
 
     def reconnect(request, call)

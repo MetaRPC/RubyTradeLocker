@@ -73,6 +73,7 @@ module MetaRPC
     # StreamReconnect, on the thread that reads the stream. An error in it is ignored, so it cannot stop the stream.
     class EventStream
       include Enumerable
+      include Discreet
 
       FIRST_WAIT = 0.5
       LONGEST_WAIT = 10.0
@@ -137,7 +138,6 @@ module MetaRPC
 
       # Without the API key and the connection id.
       def inspect = "#<#{self.class.name} #{name}#{' cancelled' if @cancelled}>"
-      alias to_s inspect
 
       private
 

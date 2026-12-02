@@ -12,6 +12,17 @@
 require_relative "../lib/metarpc_tradelocker" unless defined?(MetaRPC::TradeLocker)
 
 module SignIn
+  # Like puts, but a closed output (| head, a closed terminal) does not stop the clean-up.
+  def self.say(text)
+    $stdout.puts(text)
+  rescue SystemCallError, IOError
+    begin
+      $stderr.puts(text) # rubocop:disable Style/StderrPuts
+    rescue SystemCallError, IOError
+      nil
+    end
+  end
+
   def self.main
     account = MetaRPC::TradeLocker::TradeLockerAccount.new(grpc_server: ENV.fetch("MRPC_GRPC_SERVER", nil))
     puts "Trial key: about 15 minutes. Do not trade unattended." if account.trial?
@@ -24,11 +35,12 @@ module SignIn
     disconnect(account) if account
   end
 
-  # An open connection costs money until it is disconnected, so this runs in every case, also after Ctrl+C or a normal stop.
+  # An open connection costs money until it is disconnected, so this runs in every case, also after Ctrl+C, a normal stop and a
+  # closed terminal.
   def self.disconnect(account)
-    old = %w[INT TERM].to_h { |name| [name, Signal.trap(name) { nil }] } # a second Ctrl+C must not stop the clean-up
+    old = (%w[INT TERM HUP] & Signal.list.keys).to_h { |name| [name, Signal.trap(name) { nil }] } # a second Ctrl+C must not stop the clean-up
     failed = account.disconnect_all
-    puts "WARNING: #{failed.size} connection(s) may still be open and cost money." unless failed.empty?
+    say("WARNING: #{failed.size} connection(s) may still be open and cost money.") unless failed.empty?
   ensure
     account.close
     old&.each { |name, handler| Signal.trap(name, handler || "DEFAULT") }

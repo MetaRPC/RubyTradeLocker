@@ -1,9 +1,20 @@
 # frozen_string_literal: true
 
 require "grpc"
+require "json"
 
 module MetaRPC
   module TradeLocker
+    # Printing, logging, JSON and YAML of an object that holds secrets show only its short text.
+    module Discreet
+      def to_s = inspect
+      def as_json(*) = inspect
+      def to_json(*arguments) = inspect.to_json(*arguments)
+      def encode_with(coder) = coder["object"] = inspect
+      def pretty_print(printer) = printer.text(inspect)
+    end
+    private_constant :Discreet
+
     # The service refused the call.
     #
     # +code+ is a stable reason such as TERMINAL_INSTANCE_NOT_FOUND, or the name of the gRPC status when there is no reason.

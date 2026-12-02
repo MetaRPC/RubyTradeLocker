@@ -25,7 +25,7 @@
 | `GRANT_LIMIT_REACHED` | too many sign-ins are stored |
 | `TERMINAL_INSTANCE_NOT_FOUND` | the connection is not known, disconnected or expired: connect again |
 | `SESSION_LIMIT_REACHED` | too many open connections: disconnect some |
-| `CONNECTION_REPLACED` | the connection id now belongs to another account; nothing was sent |
+| `CONNECTION_REPLACED` | the connection id belongs, or may belong, to another account now; nothing was sent |
 | `AMBIGUOUS_REQUEST_ID` | the request id was sent on several connections: give `connection_id` |
 | `CONNECTION_ID_IN_USE` | the id belongs to another account: use another one |
 | `CONNECTION_ID_INVALID` | the id must be a GUID |
@@ -47,4 +47,5 @@ Wrong arguments raise `ArgumentError` or `TypeError` before anything is sent.
 A closed account object, and one used after a `fork`, raises `ClosedError` before anything is sent.
 
 Errors keep all their fields when you copy them or send them to another process with `Marshal`.
-Printing an account, service, sugar, stream or error never shows your API key or the connection id.
+Printing, logging, JSON and YAML of an account, service, sugar, stream, sign-in or error never show your API key, the sign-in or the connection id.
+That does not cover values you copy into your own objects.

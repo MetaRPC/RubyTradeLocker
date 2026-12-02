@@ -3,8 +3,10 @@
 # Version 3 of the rules: reused connection ids, reused request ids, clean-up, secrets in printed objects, limits, slow loops.
 require_relative "test_rules"
 require "json"
+require "logger"
 require "open3"
 require "pp"
+require "yaml"
 
 module TradeLockerTests
   class ReusedIdTest < FakeServiceTest
@@ -74,6 +76,98 @@ module TradeLockerTests
       assert_equal "CONNECTION_REPLACED", refused { made_before.first }.code
     end
 
+    # Until the answer of Connect is there, nobody knows whose the id is.
+    def test_nothing_is_sent_while_a_connect_to_another_account_is_on_its_way
+      old = @fixed.lease
+      stream = @fixed.on_quotes("7")
+      seen = Queue.new
+      streaming = background { stream.each { seen << true } }
+      seen.pop(timeout: 5)
+      @fixed.disconnect
+      @state.define_singleton_method(:saw) do |method, request, call|
+        super(method, request, call)
+        sleep(1) if method == "Connect"
+      end
+      thread = background { @fixed.connect("43") }
+      wait_until { @state.count("Connect") == 2 }
+      order = PB::PlaceOrderRequest.new(symbol_id: "7", side: "buy", type: "market", quantity: SDK.dec(1))
+      [-> { @fixed.order_send(order, connection_id: old) }, -> { @fixed.account_summary(connection_id: old) }, -> { @fixed.on_quotes("7", connection_id: old).first }].each do |call|
+        assert_equal "CONNECTION_REPLACED", refused(&call).code
+      end
+      assert_equal 0, @state.count("OrderSend")
+      thread.value
+      assert_equal "CONNECTION_REPLACED", refused { @fixed.order_send(order, connection_id: old) }.code
+      assert_equal "CONNECTION_REPLACED", refused { flunk "the stream went on" unless streaming.join(10) }.code
+      assert_equal :SUBMITTED, @fixed.order_send(order).state
+    end
+
+    def test_nothing_is_sent_after_a_connect_to_another_account_got_lost
+      old = @fixed.lease
+      @fixed.disconnect
+      @state.connect_failure = [CODES::UNAVAILABLE, ""]
+      refused { @fixed.connect("43") }
+      [old, nil].each do |connection|
+        e = refused { @fixed.order_send(PB::PlaceOrderRequest.new(symbol_id: "7", side: "buy", type: "market", quantity: SDK.dec(1)), connection_id: connection) }
+        assert_equal "CONNECTION_REPLACED", e.code
+      end
+      assert_equal "CONNECTION_REPLACED", refused { @fixed_sugar.buy_market("EURUSD", 1) }.code
+      assert_equal 0, @state.count("OrderSend")
+      assert_equal :COMPLETED, @fixed.get_command("OrderSend", "request-1").state, "asking about a trade is always possible"
+      @state.connect_failure = nil
+      @fixed.connect("43")
+      assert_equal :SUBMITTED, @fixed_sugar.buy_market("EURUSD", 1).state
+      assert_equal "CONNECTION_REPLACED", refused { @fixed.account_summary(connection_id: old) }.code
+    end
+
+    def test_a_refused_connect_to_another_account_changes_nothing
+      stream = @fixed.on_quotes("7")
+      seen = Queue.new
+      thread = background { stream.each { seen << true } }
+      seen.pop(timeout: 5)
+      old = @fixed.lease
+      @state.connect_failure = [CODES::ALREADY_EXISTS, "CONNECTION_ID_IN_USE: x"]
+      refused { @fixed.connect("43") }
+      assert_equal "USD", @fixed.account_summary(connection_id: old).currency
+      seen.clear
+      assert seen.pop(timeout: 5), "the stream goes on"
+      stream.cancel
+      thread.value
+    end
+
+    def test_a_connection_that_was_taken_over_is_closed_by_disconnect_all
+      @state.token_account = "42"
+      other = SDK::TradeLockerAccount.new("key-1", grpc_server: @server.address, id: GUID)
+      assert_empty other.connection_ids
+      stream = other.on_quotes("7")
+      seen = Queue.new
+      thread = background { stream.each { seen << true } }
+      seen.pop(timeout: 5)
+      other.connect_by_token
+      assert_equal [GUID], other.connection_ids
+      other.authenticate(PB::AuthenticationRequest.new)
+      other.connect("42")
+      seen.clear
+      assert seen.pop(timeout: 5), "the same account: the stream goes on"
+      stream.cancel
+      thread.value
+      @state.disconnects.clear
+      assert_empty other.disconnect_all
+      assert_equal [GUID], @state.disconnects
+      third = SDK::TradeLockerAccount.new("key-1", grpc_server: @server.address, id: GUID)
+      third.disconnect_all
+      assert_equal [GUID, GUID], @state.disconnects, "the current id is tried as well"
+    ensure
+      other&.close
+      third&.close
+    end
+
+    def test_connect_by_token_tells_when_the_id_belongs_to_another_account
+      old = @fixed.lease
+      @state.token_account = "99"
+      @fixed.connect_by_token
+      assert_equal "CONNECTION_REPLACED", refused { @fixed.account_summary(connection_id: old) }.code
+    end
+
     def test_the_same_account_again_goes_on
       stream = @fixed.on_quotes("7")
       seen = Queue.new
@@ -139,7 +233,7 @@ module TradeLockerTests
       @state.disconnect_unknown = a
       @state.disconnect_broken = b
       assert_equal [b], @account.disconnect_all
-      assert_equal [[a, b, c], [b]], [@state.disconnects, @account.connection_ids]
+      assert_equal [[a, b, c].sort, [b]], [@state.disconnects.sort, @account.connection_ids]
       @state.disconnect_broken = nil
       assert_empty @account.disconnect_all
       assert_empty @account.connection_ids
@@ -174,6 +268,27 @@ module TradeLockerTests
       @state.singleton_class.prepend(slow)
       assert_raises(Timeout::Error) { Timeout.timeout(0.2) { @account.disconnect_all } }
       assert_empty @account.connection_ids, "the time limit of the caller comes after the disconnect"
+    end
+
+    def test_a_second_stop_does_not_cut_off_the_clean_up
+      connections(3)
+      @state.define_singleton_method(:saw) do |method, request, call|
+        sleep(0.8) if method == "Disconnect"
+        super(method, request, call)
+      end
+      started = Time.now
+      thread = background { @account.disconnect_all }
+      3.times do
+        sleep(0.1)
+        thread.raise(Interrupt)
+      end
+      assert_kind_of(Interrupt, begin
+        thread.value
+      rescue Interrupt => e
+        e
+      end)
+      assert_empty @account.connection_ids
+      assert_operator Time.now - started, :<, 2, "all at the same time"
     end
 
     def test_disconnect_has_a_short_limit
@@ -213,6 +328,19 @@ module TradeLockerTests
   end
 
   class SecretTest < FakeServiceTest
+    def test_json_yaml_and_logs_never_show_secrets
+      sign_in
+      @service.symbol("EURUSD")
+      log = StringIO.new
+      logger = Logger.new(log)
+      objects = [@account, @service, @sugar, @account.on_account, @account.lease]
+      objects.each do |object|
+        logger.info(object)
+        texts = [object.to_json, JSON.generate({ "x" => object }), JSON.pretty_generate([object]), object.as_json.inspect, YAML.dump(object), YAML.dump([object]), log.string, format("%p %s", object, object)]
+        texts.each { |text| refute_match(/key-1|grant-1|secret-state|#{@account.id}/, text, object.class) }
+      end
+    end
+
     def test_printing_never_shows_the_key_or_the_connection_id
       sign_in
       @sugar.buy_market("EURUSD", 1)

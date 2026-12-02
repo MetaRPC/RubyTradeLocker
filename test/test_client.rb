@@ -437,7 +437,7 @@ module TradeLockerTests
         -> { s.order("EURUSD", "buy", "market", 1, client_request_id: "line-break\n") },
         -> { s.order("EURUSD", "buy", "market", 1, client_request_id: "x" * 101) },
         -> { @sugar.buy_limit("EURUSD", 1, nil) }, -> { @sugar.protect("p1") }, -> { @sugar.protect("", stop_loss: 1) },
-        -> { @sugar.close("") }, -> { @sugar.close(nil) }, -> { @sugar.close("p1", 0) }, -> { @sugar.close("p1", -1) }, -> { @sugar.close("", 1) },
+        -> { @sugar.close("") }, -> { @sugar.close(nil) }, -> { @account.account_summary(connection_id: "c-1\n") }, -> { @account.get_command("OrderSend", "request-1", connection_id: "c 1") }, -> { @sugar.close("p1", 0) }, -> { @sugar.close("p1", -1) }, -> { @sugar.close("", 1) },
         -> { s.order("EURUSD", "buy", "market", 1, price: 1) }, -> { s.order("", "buy", "market", 1) }, -> { s.order(nil, "buy", "market", 1) },
         -> { s.order("EURUSD", "buy", "limit", 1, price: 0) }, -> { s.order("EURUSD", "buy", "limit", 1, price: BigDecimal("-1.1")) },
         -> { s.order("EURUSD", "buy", "limit", 1, price: 1, stop_loss: 0) }, -> { s.order("EURUSD", "buy", "limit", 1, price: 1, take_profit: -1) },
@@ -452,7 +452,8 @@ module TradeLockerTests
       [
         -> { s.order("EURUSD", "buy", "market", 0.1) }, -> { s.order("EURUSD", "buy", "market", "1") }, -> { s.order("EURUSD", "buy", "market", 1r) },
         -> { s.order("EURUSD", "buy", "limit", 1, price: 1.1) }, -> { @sugar.protect("p1", stop_loss: 1.1) }, -> { @sugar.close("p1", 0.5) },
-        -> { @account.order_send(PB::CancelOrderRequest.new) }, -> { @account.order_send(nil) },
+        -> { @account.order_send(PB::CancelOrderRequest.new) }, -> { @account.order_send(nil) }, -> { @sugar.close("p1", nil) },
+        -> { @account.history(nil) }, -> { @account.bars(PB::HistoryRequest.new) }, -> { @account.required_margin(nil) }, -> { @account.authenticate(nil) },
         -> { PB::PlaceOrderRequest.new(quantity: 0.1) }, -> { PB::DecimalValue.new(value: 0.1) }
       ].each { |bad| assert_raises(TypeError, ArgumentError, &bad) }
       assert_equal "SYMBOL_NOT_FOUND", refused { s.order("NOPE", "buy", "market", 1) }.code
@@ -812,6 +813,50 @@ module TradeLockerTests
       assert_equal 1, @state.count("PositionClose")
     ensure
       $stdout = old
+    end
+
+    def test_trading_buys_nothing_after_a_stop
+      sign_in
+      @state.positions = []
+      reads = 0
+      @account.define_singleton_method(:opened_orders) do |**options|
+        raise Interrupt if (reads += 1) == 2 # inside buy_market_and_wait, before the order
+
+        super(**options)
+      end
+      old = $stdout
+      $stdout = out = StringIO.new
+      assert_kind_of(Interrupt, begin
+        Trading.run(@account)
+      rescue Interrupt => e
+        e
+      end)
+      assert_equal 0, @state.count("OrderSend")
+      refute_includes out.string, "WARNING"
+    ensure
+      $stdout = old
+    end
+
+    # | head, | tee that was stopped, a closed terminal
+    class BrokenPipe < StringIO
+      def write(*) = raise(Errno::EPIPE)
+    end
+
+    def test_trading_closes_and_disconnects_when_the_output_is_gone
+      @state.trade_state = :COMPLETED
+      @state.positions = []
+      @state.position_after_trade = %w[p9 7 600]
+      sign_in
+      old = [$stdout, $stderr]
+      $stdout = BrokenPipe.new
+      $stderr = BrokenPipe.new
+      Trading.run(@account)
+      SignIn.disconnect(@account)
+      assert_equal [1, 1], [@state.count("OrderSend"), @state.count("PositionClose")]
+      assert_empty @state.positions
+      assert_empty @account.connection_ids
+    ensure
+      $stdout, $stderr = old
     end
 
     def test_trading_warns_when_it_is_stopped_while_buying

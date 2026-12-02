@@ -56,6 +56,8 @@ module MetaRPC
     #
     # Every method uses one connection from start to end: the one that was current when the method began.
     class TradeLockerSugar
+      include Discreet
+
       # The service below.
       attr_reader :service
 
@@ -65,7 +67,6 @@ module MetaRPC
 
       # Without the connection ids.
       def inspect = "#<#{self.class.name} #{service.inspect}>"
-      alias to_s inspect
 
       # Buys at market. The answer may say only SUBMITTED: use buy_market_and_wait, or Service#wait_for_result.
       def buy_market(symbol, units, client_request_id: nil)
@@ -131,12 +132,13 @@ module MetaRPC
       end
 
       # Closes a position, or part of it. Without units it first reads the size of the position and then closes all of it.
+      # nil is refused as units, so a size that nobody knows can never mean "everything".
       # It raises an ApiException with the code POSITION_NOT_FOUND, and sends nothing, when there is no such position.
-      def close(position_id, units = nil, client_request_id: nil)
+      def close(position_id, units = :all, client_request_id: nil)
         checked(position_id)
         used = service.account.lease
         request_id = service.account.class.request_id(client_request_id)
-        quantity = units.nil? ? size_of(position_id, used) : positive(units)
+        quantity = units == :all ? size_of(position_id, used) : positive(units)
         send_close(position_id, quantity, request_id, used)
       rescue ApiException => e
         e.client_request_id ||= request_id

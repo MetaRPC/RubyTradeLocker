@@ -51,6 +51,7 @@ the SDK chose the id itself, so the same connection is opened and not a second o
 The tried id stays in `connection_ids`, because that connection may be open. The exception has it as `connection_id`.
 
 If you use your own id again for **another** account, operations and streams that began before end with `CONNECTION_REPLACED`.
+The same happens while that `connect` is on its way, and after its answer was lost, until `connect`, `connect_by_token` or `disconnect` worked.
 After a `fork`, make a new account object in the new process.
 
 ## First read
@@ -72,9 +73,10 @@ ensure
 end
 ```
 
-`disconnect_all` tries every connection, goes on after an error, and returns the ids that could not be closed.
-Ruby runs `ensure` also after Ctrl+C and a normal stop (SIGTERM), but not after a hard kill.
-`disconnect` takes 10 seconds at most and is not cut off by a `Timeout` or `Thread#raise`.
+`disconnect_all` tries every connection at the same time, goes on after an error, and returns the ids that could not be closed.
+It also closes the current connection when you only took it over with `connect_by_token` or your own id.
+Ruby runs `ensure` also after Ctrl+C, a normal stop (SIGTERM) and a closed terminal (SIGHUP), but not after a hard kill.
+`disconnect` and `disconnect_all` take 10 seconds at most. A `Timeout`, `Thread#raise` or a second Ctrl+C does not cut them off.
 
 `disconnect` closes the connection and stops its cost. Open positions and orders stay at the broker.
 `close` only closes the network channel and ends the streams. The connection goes on and costs money.

@@ -12,7 +12,7 @@ else
   if result.origin == :new
     service = sugar.service
     service.wait_for_result(sugar.protect(result.position_id, stop_loss: BigDecimal("1.05")))
-    service.wait_for_result(sugar.close(result.position_id, result.filled))
+    service.wait_for_result(sugar.close(result.position_id, result.filled)) if result.filled # nil: nobody can tell, check the account
   end
 end
 ```
@@ -24,7 +24,7 @@ end
 | `buy_limit`, `sell_limit`, `buy_stop`, `sell_stop` | `(symbol, units, price, stop_loss:, take_profit:)` |
 | `protect(position_id, stop_loss:, take_profit:)` | a value left out is not changed |
 | `clear_protection(position_id, stop_loss: true, take_profit: true)` | removes the stop loss and/or the take profit |
-| `close(position_id, units)` | closes part of a position; without `units` it reads the size and closes all of it |
+| `close(position_id, units)` | closes part of a position; without `units` it reads the size and closes all of it; `nil` is refused |
 | `close_all(symbol)` | closes positions one after another and returns one result per position |
 
 `buy_market_and_wait` returns a `MarketResult`: `command`, `position`, `position_id`, `origin`, `size`, `filled`, `candidates`, `checked`, `error` and `warning`.

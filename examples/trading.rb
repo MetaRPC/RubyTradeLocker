@@ -3,6 +3,7 @@
 # Opens the smallest EURUSD position on a DEMO account, protects it and closes it. Run: ruby examples/trading.rb
 #
 # Ctrl+C before the buy: nothing is bought. After the buy: it tries once to close. Either way it disconnects.
+# A closed output or terminal does not stop that.
 require_relative "sign_in"
 
 class Trading
@@ -27,7 +28,7 @@ class Trading
   def run
     instrument = @service.symbol("EURUSD")
     unless @service.positions("EURUSD").empty?
-      puts "There is a EURUSD position already. Nothing was bought: on some accounts a new order would change that position."
+      tell "There is a EURUSD position already. Nothing was bought: on some accounts a new order would change that position."
       return
     end
     buy(instrument)
@@ -36,7 +37,7 @@ class Trading
     protect(instrument)
     close
   rescue SDK::ApiException => e
-    puts "#{e.code}: #{e.message}"
+    tell "#{e.code}: #{e.message}"
     settle_lost(e) if e.is_a?(SDK::TradeOutcomeUnknown)
   ensure
     finish
@@ -48,27 +49,33 @@ class Trading
     units = SDK.to_decimal(instrument.min_quantity) || 1000
     @may_be_open = true
     result = @sugar.buy_market_and_wait("EURUSD", units)
-    say("buy", result.command)
     @may_be_open = false if %i[REJECTED EXPIRED_BEFORE_DISPATCH].include?(result.command.state)
-    if result.position.nil?
-      puts "No position was found. #{result.warning}"
-    elsif result.origin != :new
-      puts "The order changed an older position. It is left alone."
-    else
+    if result.origin == :new
       @position_id = result.position_id
       @units = result.filled
-      puts "position #{@position_id} has #{result.size.to_s('F')} units"
     end
+    say("buy", result.command)
+    if result.position.nil?
+      tell "No position was found. #{result.warning}"
+    elsif result.origin != :new
+      tell "The order changed an older position. It is left alone."
+    else
+      tell "position #{@position_id} has #{result.size.to_s('F')} units"
+    end
+  rescue Exception => e # rubocop:disable Lint/RescueException
+    # Stopped or refused before the order was sent: there is nothing to close.
+    @may_be_open = false if result.nil? && !e.is_a?(SDK::StoppedTrade) && !e.is_a?(SDK::TradeOutcomeUnknown)
+    raise
   end
 
   # A stop loss 10 % below the price. When it is refused, the position is still closed.
   def protect(instrument)
     bid = @service.quote(instrument.name).bid
-    return puts("no price, so no stop loss was set") if bid.nil?
+    return tell("no price, so no stop loss was set") if bid.nil?
 
     say("protect", @service.wait_for_result(@sugar.protect(@position_id, stop_loss: (bid * BigDecimal("0.9")).round(instrument.digits))))
   rescue SDK::ApiException => e
-    puts "protect: #{e.code}. Closing the position."
+    tell "protect: #{e.code}. Closing the position."
   end
 
   # Sent once and never again, also when nobody knows what became of it.
@@ -76,7 +83,7 @@ class Trading
     return if @close_sent
 
     @close_sent = true
-    command = @service.wait_for_result(@sugar.close(@position_id, @units))
+    command = @service.wait_for_result(@units ? @sugar.close(@position_id, @units) : @sugar.close(@position_id))
     say("close", command)
     return unless %i[COMPLETED SUBMITTED].include?(command.state)
 
@@ -85,15 +92,15 @@ class Trading
 
       sleep(0.5)
     end
-    puts "The position is closed." unless @may_be_open
+    tell "The position is closed." unless @may_be_open
   end
 
   # The answer was lost. Ask what happened. Never send the order again blindly.
   def settle_lost(lost)
     found = @service.resolve_outcome(lost, timeout: 15)
-    puts "outcome of #{lost.operation}: #{found ? found.state : 'no record'}"
+    tell "outcome of #{lost.operation}: #{found ? found.state : 'no record'}"
   rescue SDK::ApiException => e
-    puts "outcome of #{lost.operation}: #{e.code}"
+    tell "outcome of #{lost.operation}: #{e.code}"
   end
 
   # Runs on every way out, also after Ctrl+C: try once to close, then warn when a position may be left.
@@ -102,15 +109,17 @@ class Trading
       begin
         close
       rescue SDK::ApiException => e
-        puts "close: #{e.code}"
+        tell "close: #{e.code}"
       end
     end
   ensure
-    puts "WARNING: #{@position_id ? "position #{@position_id}" : 'a position'} may still be open. Check your account." if @may_be_open
+    tell "WARNING: #{@position_id ? "position #{@position_id}" : 'a position'} may still be open. Check your account." if @may_be_open
   end
 
+  def tell(text) = SignIn.say(text)
+
   def say(what, command)
-    puts "#{what}: #{command.state}, #{STATES.fetch(command.state, 'a state this version does not know')} #{command.error_code}".strip
+    tell "#{what}: #{command.state}, #{STATES.fetch(command.state, 'a state this version does not know')} #{command.error_code}".strip
   end
 end
 

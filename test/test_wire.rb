@@ -155,6 +155,33 @@ module TradeLockerWireTests
     end
   end
 
+  # A Connect that the network answered, not the service: the connection may be open and cost money.
+  class LostConnectTest < Minitest::Test
+    (LOST.keys - %w[resource_exhausted_without_a_reason]).each do |what|
+      define_method("test_the_id_of_a_connect_is_kept_after_#{what}") do
+        raw = RawServer.new(&LOST[what])
+        account = SDK::TradeLockerAccount.new("key-1", grpc_server: raw.address, call_timeout: 3)
+        e = assert_raises(SDK::ApiException) { account.connect("42", "grant-1") }
+        assert_equal [e.connection_id], account.connection_ids
+        sleep(0.1)
+        assert_equal 1, raw.bodies.size
+      ensure
+        account&.close
+        raw&.stop
+      end
+    end
+
+    def test_a_real_refusal_forgets_the_id
+      raw = RawServer.new { |server, socket, stream| server.headers(socket, stream, GRPC_OK + [["grpc-status", "8"], ["grpc-message", "SESSION_LIMIT_REACHED: x"]], 1) }
+      account = SDK::TradeLockerAccount.new("key-1", grpc_server: raw.address)
+      assert_equal "SESSION_LIMIT_REACHED", assert_raises(SDK::ApiException) { account.connect("42", "grant-1") }.code
+      assert_empty account.connection_ids
+    ensure
+      account&.close
+      raw&.stop
+    end
+  end
+
   # What the service really sent is a refusal, not an unknown outcome.
   class RefusalTest < Minitest::Test
     { "7" => "API_KEY_READ_ONLY: no trading", "16" => "API_KEY_INVALID: unknown", "8" => "RATE_LIMITED", "9" => "REAUTHENTICATION_REQUIRED",

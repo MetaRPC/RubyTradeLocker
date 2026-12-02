@@ -251,6 +251,21 @@ module TradeLockerTests
       assert_same original, refused(SDK::TradeOutcomeUnknown) { @service.resolve_outcome(original, timeout: 1) }
     end
 
+    # A proxy page or a reset stream says nothing about the order, and neither does a refused question.
+    def test_resolve_never_turns_a_lost_order_into_a_refusal
+      made_up = [[CODES::PERMISSION_DENIED, "Received http2 header with status: 403"], [CODES::UNIMPLEMENTED, "Received http2 header with status: 404"],
+                 [CODES::PERMISSION_DENIED, "Stream removed (RST_STREAM (Received RST_STREAM with error code 12))"], [CODES::PERMISSION_DENIED, ""]]
+      @state.fail_commands = made_up.dup
+      assert_equal :COMPLETED, @service.resolve_outcome(lost).state, "it asks again"
+      @state.fail_commands = made_up.dup
+      assert_equal :COMPLETED, @service.wait_for_result("OrderSend", "request-1").state
+      @state.fail_commands = [[CODES::PERMISSION_DENIED, "INSUFFICIENT_FUNDS: no"]]
+      original = lost
+      e = refused(SDK::TradeOutcomeUnknown) { @service.resolve_outcome(original) }
+      assert_same original, e
+      assert_equal "INSUFFICIENT_FUNDS", e.cause.code
+    end
+
     def test_resolve_takes_a_command_and_says_still_unknown
       @state.command_state = :EXECUTION_UNKNOWN
       command = PB::Command.new(operation: "PositionClose", client_request_id: "request-1", state: :EXECUTION_UNKNOWN)
