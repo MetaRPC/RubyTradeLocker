@@ -1,0 +1,65 @@
+site_name: RubyTradeLocker SDK Documentation
+site_url: https://metarpc.github.io/RubyTradeLocker/
+site_description: Ruby SDK for the MetaRPC TradeLocker API
+
+repo_name: MetaRPC/RubyTradeLocker
+repo_url: https://github.com/MetaRPC/RubyTradeLocker
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  language: en
+  icon:
+    logo: material/language-ruby
+    repo: fontawesome/brands/github
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.tracking
+    - navigation.expand
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - toc.follow
+
+markdown_extensions:
+  - admonition
+  - tables
+  - attr_list
+  - pymdownx.superfences
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - toc:
+      permalink: true
+      toc_depth: 3
+
+plugins:
+  - search
+
+copyright: >
+  Copyright &copy; 2026 MetaRPC. TradeLocker is a trademark of its owner.
+  This project is not affiliated with it.
+
+nav:
+  - Home: index.md
+  - Getting started: getting_started.md
+  - API reference:
+    - TradeLockerAccount: account.md
+    - TradeLockerService: service.md
+    - TradeLockerSugar: sugar.md
+  - Trading safely: trading_safety.md
+  - Streaming: streaming.md
+  - Errors: errors.md

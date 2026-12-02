@@ -1,0 +1,6 @@
+# frozen_string_literal: true
+
+# Runs every test: ruby test/all.rb
+require_relative "test_client"
+require_relative "test_rules"
+require_relative "test_wire"
