@@ -29,10 +29,14 @@ module MetaRPC
 
     # What buy_market_and_wait and sell_market_and_wait found.
     #
-    # command: the last answer of the trade. position: the position of the trade, or nil. origin: :new, or :existed when the position
-    # was open before and this trade changed it (a netting account). candidates: several positions that could be it.
+    # command: the last answer of the trade.
+    # position: the position of the trade, or nil. Only the position id of the command makes a position the one of this trade.
+    # origin: :new, or :existed when the position was open before and this trade changed it (a netting account).
+    # filled: what this trade added in units, or nil when nobody can tell.
+    # candidates: without a position id, the positions of the symbol that are new or changed. Another trade may have made them.
+    # older: positions of the symbol that were open before and are gone or smaller now.
     # checked: the open positions could be read. error: what went wrong after the trade was sent, or nil.
-    MarketResult = Struct.new(:command, :position, :origin, :filled, :candidates, :checked, :error) do
+    MarketResult = Struct.new(:command, :position, :origin, :filled, :candidates, :older, :checked, :error) do
       include PortableResult
 
       # The id of the position that was found, or nil.
@@ -45,8 +49,9 @@ module MetaRPC
       def warning
         return nil if position
         return "The open positions could not be read. A position may be open: check your account." unless checked
-        return "Several positions could be the one of this trade. Check your account." unless candidates.empty?
         return nil if %i[REJECTED EXPIRED_BEFORE_DISPATCH].include?(command.state)
+        return "An older position of this symbol is gone or smaller. Nobody can tell what this order did: check your account." unless older.empty?
+        return "Positions of this symbol are new or changed, but the broker named none for this order. Check your account." unless candidates.empty?
 
         "No position was found (state #{command.state}). One may still be open: check your account."
       end
@@ -80,6 +85,7 @@ module MetaRPC
 
       # Buys at market, waits until the command is finished and finds the open position. Returns a MarketResult with its real size.
       # filled is what this trade added, when that can be told. An account that nets positions changes an older position: see origin.
+      # Without a position id from the broker there is no position, only candidates: look at warning.
       #
       # A lost answer raises TradeOutcomeUnknown. An error of the service after the answer is in MarketResult#error.
       # When you stop it after the order was sent, the stop goes on: Timeout gives TradeOutcomeUnknown with results = [MarketResult],
@@ -183,7 +189,7 @@ module MetaRPC
         request_id = account.class.request_id(client_request_id)
         before = account.opened_orders(connection_id: used).positions.to_h { |p| [p.id, p] }
         symbol_id = service.symbol(symbol, connection_id: used).id
-        result = MarketResult.new(nil, nil, nil, nil, [], false, nil)
+        result = MarketResult.new(nil, nil, nil, nil, [], [], false, nil)
         outcome = -> { stopped_order(result, request_id, used) }
         Watched.run(outcome) do
           result.command = service.order(symbol, side, "market", units, client_request_id: request_id, connection_id: used)
@@ -192,7 +198,7 @@ module MetaRPC
           rescue ApiException => e
             result.error = e
           end
-          find_position(result, before, symbol_id, side, used)
+          find_position(result, before, symbol_id, side, units, used)
           result
         end
       end
@@ -213,12 +219,11 @@ module MetaRPC
       end
 
       # The position list may come a moment after the command. All tries together take 10 seconds at most.
-      def find_position(result, before, symbol_id, side, used)
+      def find_position(result, before, symbol_id, side, units, used)
         return result.checked = true if %i[REJECTED EXPIRED_BEFORE_DISPATCH].include?(result.command.state)
 
         stop_at = now + 10
-        tries = 8
-        tries.times do |attempt|
+        8.times do |attempt|
           sleep(0.5) if attempt.positive?
           left = stop_at - now
           break if left <= 0
@@ -230,29 +235,43 @@ module MetaRPC
             next
           end
           result.checked = true
-          choose(result, positions, before, symbol_id, side, attempt == tries - 1)
-          break if result.position || !result.candidates.empty?
+          compare(result, positions.select { |p| p.symbol_id == symbol_id }, before.values.select { |p| p.symbol_id == symbol_id })
+          break if result.position
+          break if named_position(result.command).nil? && !(result.candidates + result.older).empty?
         end
+        tell_origin(result, before[result.position.id], side, units) if result.position
       end
 
-      # The position the broker named. Without a name, or when it does not show up, the only one that changed.
-      def choose(result, positions, before, symbol_id, side, last_try)
-        wanted = result.command.position_id
-        result.position = positions.find { |p| p.id == wanted }
-        if result.position.nil? && (wanted.empty? || last_try)
-          changed = positions.select { |p| p.symbol_id == symbol_id && p.side == side && before[p.id]&.quantity&.value != p.quantity&.value }
-          changed.size == 1 ? result.position = changed.first : result.candidates = changed
-        end
-        tell_origin(result, before[result.position.id], side) if result.position
+      # The only proof that a position belongs to the order. Size and side prove nothing: another trade can have the same.
+      def named_position(command)
+        [command.position_id, command.confirmed_position&.id].find { |id| !id.to_s.empty? }
       end
 
-      # What this trade added can be told only when the position is, and was, on the side of the trade.
-      def tell_origin(result, older, side)
+      def compare(result, positions, older)
+        named = named_position(result.command)
+        result.position = named && positions.find { |p| p.id == named }
+        result.older = older.select { |old| smaller?(positions.find { |p| p.id == old.id }, old) }
+        changed = positions.reject { |p| older.any? { |old| old.id == p.id && same_size?(old, p) } }
+        result.candidates = result.position ? [] : changed.reject { |p| result.older.any? { |old| old.id == p.id } }
+      end
+
+      def same_size?(old, position) = old.side == position.side && old.quantity&.value == position.quantity&.value
+
+      def smaller?(position, old)
+        return true if position.nil? || position.side != old.side
+
+        size, was = [position, old].map { |p| TradeLocker.to_decimal(p.quantity) }
+        !size.nil? && !was.nil? && size < was
+      end
+
+      # What this trade added can be told only when the position is, and was, on the side of the trade, and when it is not more than
+      # what was ordered: the rest would be from another trade.
+      def tell_origin(result, older, side, units)
         result.origin = older.nil? ? :new : :existed
         return if result.size.nil? || result.position.side != side || (older && older.side != side)
 
         was = older.nil? ? 0 : TradeLocker.to_decimal(older.quantity)
-        result.filled = result.size - was unless was.nil? || result.size < was
+        result.filled = result.size - was unless was.nil? || !(result.size - was).between?(0, units)
       end
 
       def close_one(result, position, used)

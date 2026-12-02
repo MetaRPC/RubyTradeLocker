@@ -139,9 +139,11 @@ module TradeLockerTests
       other = SDK::TradeLockerAccount.new("key-1", grpc_server: @server.address, id: GUID)
       assert_empty other.connection_ids
       stream = other.on_quotes("7")
+      assert_empty other.connection_ids, "nothing was sent yet"
       seen = Queue.new
       thread = background { stream.each { seen << true } }
       seen.pop(timeout: 5)
+      assert_equal [GUID], other.connection_ids
       other.connect_by_token
       assert_equal [GUID], other.connection_ids
       other.authenticate(PB::AuthenticationRequest.new)
@@ -268,6 +270,75 @@ module TradeLockerTests
       @state.singleton_class.prepend(slow)
       assert_raises(Timeout::Error) { Timeout.timeout(0.2) { @account.disconnect_all } }
       assert_empty @account.connection_ids, "the time limit of the caller comes after the disconnect"
+    end
+
+    def stop_during_connect(stop)
+      @account.authenticate(PB::AuthenticationRequest.new)
+      @state.really_open = []
+      @state.connect_delay = 1
+      thread = background { stop == :timeout ? Timeout.timeout(0.3) { @account.connect("42") } : @account.connect("42") }
+      wait_until { @state.count("Connect") == 1 }
+      thread.raise(stop) unless stop == :timeout
+      assert_kind_of(stop == :timeout ? Timeout::Error : stop, begin
+        thread.value
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        e
+      end)
+    end
+
+    def test_disconnect_never_overtakes_a_connect
+      [:timeout, Interrupt, IOError].each do |stop|
+        stop_during_connect(stop)
+        assert_equal 1, @account.connection_ids.size
+        assert_empty @account.disconnect_all
+        assert_equal %w[connected disconnect], [@state.events.pop(timeout: 1), @state.events.pop(timeout: 1)]
+        assert_equal [[], []], [@state.really_open, @account.connection_ids]
+        @state.reset
+      end
+      stop_during_connect(:timeout)
+      @account.disconnect(@account.connection_ids[0])
+      assert_empty @state.really_open
+    end
+
+    def test_a_stopped_connect_is_opened_by_the_next_one
+      stop_during_connect(:timeout)
+      @state.connect_delay = 0
+      first = @account.connection_ids[0]
+      assert_equal first, @account.connect("42").id
+      assert_equal [[first], 1], [@account.connection_ids, @state.connects.uniq.size]
+      refute_equal first, @account.connect("42").id
+    end
+
+    def test_a_connection_that_opens_after_an_unclear_connect_is_still_closed
+      @account.authenticate(PB::AuthenticationRequest.new)
+      @state.really_open = []
+      @state.connect_failure = [CODES::UNAVAILABLE, ""]
+      lost = refused { @account.connect("42") }.connection_id
+      late = background do
+        sleep(1.5)
+        @state.really_open << lost
+      end
+      assert_empty @account.disconnect_all
+      late.join
+      assert_empty @state.really_open
+      assert_operator @state.count("Disconnect"), :>=, 3
+    end
+
+    def test_not_found_after_an_unclear_connect_is_believed_after_a_while
+      @account.authenticate(PB::AuthenticationRequest.new)
+      @state.really_open = []
+      @state.connect_failure = [CODES::DEADLINE_EXCEEDED, ""]
+      lost = refused { @account.connect("42") }.connection_id
+      started = Time.now
+      thread = background { @account.disconnect_all }
+      wait_until { @state.count("Disconnect") >= 2 }
+      assert_equal [lost], @account.connection_ids, "not believed yet"
+      assert_equal [], thread.value
+      assert_operator Time.now - started, :>=, 5
+      assert_empty @account.connection_ids
+      started = Time.now
+      @account.disconnect_all
+      assert_operator Time.now - started, :<, 1, "a clear not found is believed at once"
     end
 
     def test_a_second_stop_does_not_cut_off_the_clean_up
@@ -512,7 +583,7 @@ module TradeLockerTests
     def test_errors_can_be_copied_to_another_process
       lost = SDK::TradeOutcomeUnknown.new("OrderSend", "request-1", CODES::UNAVAILABLE, "c-1", by_caller: true)
       lost.results = [SDK::CloseResult.new("p1", "request-2", true, PB::Command.new(state: :COMPLETED, order_id: "o"), SDK::ApiException.new("A_CODE", "text", 7)),
-                      SDK::MarketResult.new(PB::Command.new(state: :SUBMITTED), PB::Position.new(id: "p", quantity: SDK.dec(5)), :new, BigDecimal(5), [], true, nil)]
+                      SDK::MarketResult.new(PB::Command.new(state: :SUBMITTED), PB::Position.new(id: "p", quantity: SDK.dec(5)), :new, BigDecimal(5), [], [], true, nil)]
       [Marshal.load(Marshal.dump(lost)), lost.dup, lost.clone].each do |copy|
         assert_equal [lost.message, "TRADE_OUTCOME_UNKNOWN", "OrderSend", "request-1", "c-1", CODES::UNAVAILABLE, true],
                      [copy.message, copy.code, copy.operation, copy.client_request_id, copy.connection_id, copy.status_code, copy.by_caller?]
@@ -530,7 +601,7 @@ module TradeLockerTests
       sugar = sdk::TradeLockerSugar.new(account)
       Signal.trap("TERM") { exit(5) } if ARGV[1] == "exit"
       Thread.new do
-        sleep(1.5)
+        sleep(4)
         ARGV[1] == "exit" ? Thread.main.raise(SystemExit.new(5)) : Process.kill(ARGV[1], Process.pid)
       end
       begin
@@ -556,7 +627,7 @@ module TradeLockerTests
     %w[INT exit].product(%w[wait close send]).each do |signal, what|
       define_method("test_#{signal}_stops_the_loop_during_#{what}") do
         @state.commands = [:SUBMITTED] * 999
-        @state.trade_delay = what == "wait" ? 0 : 4
+        @state.trade_delay = what == "wait" ? 0 : 12
         lib = File.expand_path("../lib/metarpc_tradelocker", __dir__)
         out, = Open3.capture2e(RbConfig.ruby, "-r", lib, "-e", PROGRAM, @server.address, signal, what)
         assert_match(/STOPPED (Interrupt|SystemExit) 32/, out)

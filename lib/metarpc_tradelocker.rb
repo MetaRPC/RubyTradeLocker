@@ -19,6 +19,7 @@ end
 
 require_relative "metarpc_tradelocker/version"
 require_relative "metarpc_tradelocker/errors"
+require_relative "metarpc_tradelocker/discreet_messages"
 require_relative "metarpc_tradelocker/values"
 require_relative "metarpc_tradelocker/event_stream"
 require_relative "metarpc_tradelocker/tradelocker_account"

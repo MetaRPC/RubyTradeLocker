@@ -50,6 +50,15 @@ module MetaRPC
         @reason = reason
       end
 
+      # For YAML: everything but the full connection id and the results of a helper.
+      def encode_with(coder)
+        coder["code"] = code
+        coder["message"] = message
+        coder["status"] = status_name
+        coder["client_request_id"] = client_request_id
+        coder["connection_id"] = "#{connection_id[0, 4]}..." unless connection_id.to_s.empty?
+      end
+
       # The gRPC status as text, for example "NOT_FOUND".
       def status_name = STATUS_NAMES.fetch(status_code, status_code.to_s)
 

@@ -31,6 +31,9 @@ module SignIn
     yield account
   rescue MetaRPC::TradeLocker::ApiException => e
     abort "#{e.code}: #{e.message}"
+  rescue SignalException => e # Ctrl+C or a normal stop, also while it waits for the browser sign-in
+    say("Stopped.")
+    exit(128 + e.signo)
   ensure
     disconnect(account) if account
   end

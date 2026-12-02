@@ -48,4 +48,8 @@ A closed account object, and one used after a `fork`, raises `ClosedError` befor
 
 Errors keep all their fields when you copy them or send them to another process with `Marshal`.
 Printing, logging, JSON and YAML of an account, service, sugar, stream, sign-in or error never show your API key, the sign-in or the connection id.
-That does not cover values you copy into your own objects.
+The generated messages that hold a password, a token, a grant or a connection id are hidden in the same way.
+This covers `inspect`, `p`, `pp`, `to_s`, `puts`, `Logger`, JSON, `as_json` (Rails) and YAML.
+
+It does **not** cover tools that read instance variables directly, such as `Oj` in object mode and `awesome_print`, nor `to_h`, `encode_json` and values
+you copy into your own objects. Do not dump these objects with them.

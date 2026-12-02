@@ -3,7 +3,7 @@
 # Opens the smallest EURUSD position on a DEMO account, protects it and closes it. Run: ruby examples/trading.rb
 #
 # Ctrl+C before the buy: nothing is bought. After the buy: it tries once to close. Either way it disconnects.
-# A closed output or terminal does not stop that.
+# A closed output, or on Linux and macOS a closed terminal, does not stop that. Closing the window on Windows ends Ruby at once.
 require_relative "sign_in"
 
 class Trading
@@ -46,9 +46,9 @@ class Trading
   private
 
   def buy(instrument)
-    units = SDK.to_decimal(instrument.min_quantity) || 1000
+    @ordered = SDK.to_decimal(instrument.min_quantity) || 1000
     @may_be_open = true
-    result = @sugar.buy_market_and_wait("EURUSD", units)
+    result = @sugar.buy_market_and_wait("EURUSD", @ordered)
     @may_be_open = false if %i[REJECTED EXPIRED_BEFORE_DISPATCH].include?(result.command.state)
     if result.origin == :new
       @position_id = result.position_id
@@ -99,12 +99,25 @@ class Trading
   def settle_lost(lost)
     found = @service.resolve_outcome(lost, timeout: 15)
     tell "outcome of #{lost.operation}: #{found ? found.state : 'no record'}"
+    own_position(found) if lost.operation == "OrderSend" && found && !found.position_id.empty?
   rescue SDK::ApiException => e
     tell "outcome of #{lost.operation}: #{e.code}"
   end
 
+  # Only the position the command itself names is ours. Any other one is left alone.
+  def own_position(command)
+    position = @service.positions("EURUSD").find { |p| p.id == command.position_id }
+    return if position.nil?
+
+    @position_id = position.id
+    @units = [SDK.to_decimal(position.quantity), @ordered].min
+  end
+
   # Runs on every way out, also after Ctrl+C: try once to close, then warn when a position may be left.
   def finish
+    if $!.is_a?(SignalException) && @may_be_open # rubocop:disable Style/SpecialGlobalVars
+      tell "Stopping. #{@position_id ? "Position #{@position_id}" : 'A position'} and the connection stay open if the program is ended now."
+    end
     if @may_be_open && @position_id && !@close_sent
       begin
         close

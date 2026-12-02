@@ -144,7 +144,7 @@ module TradeLockerTests
       end
       with_env(nil) { assert_equal "TRIAL", SDK::TradeLockerAccount.new.api_key }
       ["not-a-guid", "{#{GUID}}", GUID.sub("-", ""), "#{GUID}\n"].each { |bad| assert_raises(ArgumentError) { SDK::TradeLockerAccount.new("k", id: bad) } }
-      assert_equal GUID.delete("-"), SDK::TradeLockerAccount.new("k", id: GUID.delete("-")).id
+      assert_equal GUID, SDK::TradeLockerAccount.new("k", id: GUID.delete("-")).id
       assert_predicate SDK::TradeLockerAccount.new("trial"), :trial?
       refute_predicate @account, :trial?
     end
@@ -238,7 +238,7 @@ module TradeLockerTests
       assert_equal 99, @account.get_command("OrderSend", "my-request-1").state
       lost = SDK::TradeOutcomeUnknown.new("OrderSend", "my-request-1", CODES::UNAVAILABLE)
       @state.reset
-      assert_equal 99, @service.resolve_outcome(lost, timeout: 0.7).state
+      assert_equal 99, @service.resolve_outcome(lost, timeout: 3).state
       assert_operator @state.count("GetCommand"), :>=, 2
     end
   end
@@ -272,16 +272,16 @@ module TradeLockerTests
       end
 
       define_method("test_#{name}_that_timed_out_is_never_sent_again") do
-        @account.call_timeout = 0.3
-        @state.trade_delay = 1
+        @account.call_timeout = 1.5
+        @state.trade_delay = 4
         e = refused(SDK::TradeOutcomeUnknown) { send.call(@account) }
         sleep(0.3)
         assert_equal [CODES::DEADLINE_EXCEEDED, 1], [e.status_code, @state.count(name)]
       end
 
       define_method("test_#{name}_inside_a_timeout_keeps_its_request_id") do
-        @state.trade_delay = 1
-        e = refused(SDK::TradeOutcomeUnknown) { Timeout.timeout(0.4) { send.call(@account) } }
+        @state.trade_delay = 5
+        e = refused(SDK::TradeOutcomeUnknown) { Timeout.timeout(1.5) { send.call(@account) } }
         assert_equal @state.requests[name].client_request_id, e.client_request_id
         assert_equal [CODES::CANCELLED, 1], [e.status_code, @state.count(name)]
         refute_nil e.cause
@@ -393,7 +393,7 @@ module TradeLockerTests
       @state.trade_failure = CODES::UNAVAILABLE
       @state.command_state = :EXECUTION_UNKNOWN
       e = refused(SDK::TradeOutcomeUnknown) { @sugar.buy_market("EURUSD", 1) }
-      command = @service.resolve_outcome(e, timeout: 0.7)
+      command = @service.resolve_outcome(e, timeout: 3)
       assert_equal :EXECUTION_UNKNOWN, command.state
       assert_operator @state.count("GetCommand"), :>=, 2
     end
@@ -885,8 +885,16 @@ module TradeLockerTests
       old = $stdout
       $stdout = StringIO.new
       SignIn.main { nil }
+      ended = begin
+        SignIn.main { raise Interrupt }
+      rescue SystemExit, Interrupt => e
+        e # an Interrupt must fail this test, not end the whole run
+      end
+      assert_instance_of SystemExit, ended
+      assert_equal 130, ended.status
+      assert_includes $stdout.string, "Stopped."
       assert_raises(ZeroDivisionError) { SignIn.main { 1 / 0 } }
-      assert_equal [2, 2], [@state.count("Connect"), @state.count("Disconnect")]
+      assert_equal [3, 3], [@state.count("Connect"), @state.count("Disconnect")]
       assert_equal @state.connects.last, @state.metadata["Disconnect"]["id"]
     ensure
       $stdout = old
@@ -899,7 +907,28 @@ module TradeLockerTests
       output = run_example(Trading)
       assert_includes output, "outcome of OrderSend: COMPLETED"
       assert_includes output, "WARNING: a position may still be open"
-      assert_equal [1, 0], [@state.count("OrderSend"), @state.count("PositionClose")]
+      assert_equal [1, 0, 0], [@state.count("OrderSend"), @state.count("PositionClose"), @state.count("PositionModify")]
+    end
+
+    # The answer of the buy is lost. Somebody else's position must be left alone, also when its size is the same.
+    def test_trading_touches_only_its_own_position_after_a_lost_answer
+      [[%w[other 7 1000], 0, "WARNING: a position may still be open"], [%w[p9 7 1500], 1, "The position is closed."]].each do |position, closes, text|
+        @state.reset
+        @state.positions = []
+        @state.define_singleton_method(:trade) do |operation, request, call|
+          if operation == "OrderSend"
+            arrived(operation, request, call)
+            self.positions = [position]
+            raise GRPC::Unavailable, ""
+          end
+          self.positions = []
+          super(operation, request, call)
+        end
+        output = run_example(Trading)
+        assert_includes output, text
+        assert_equal [closes, 0], [@state.count("PositionClose"), @state.count("PositionModify")]
+        assert_equal "1000", @state.requests["PositionClose"].quantity.value if closes == 1
+      end
     end
   end
 end

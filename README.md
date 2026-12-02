@@ -16,9 +16,15 @@ gem "metarpc_tradelocker", git: "https://github.com/MetaRPC/RubyTradeLocker.git"
 gem "grpc", "~> 1.84.1" # on Windows: the last version that needs no C++ compiler
 ```
 
+```bash
+bundle install
+```
+
 ## Quick start
 
 > **An open connection costs money** until you call `disconnect`. One hour is the minimum. Closing the program does not stop it.
+
+Save this as `quick_start.rb` and run it with `bundle exec ruby quick_start.rb`:
 
 ```ruby
 require "metarpc_tradelocker"
@@ -38,6 +44,8 @@ begin
   account.connect(chosen.account_id)
   summary = account.account_summary
   puts "#{MetaRPC::TradeLocker.to_decimal(summary.balance)&.to_s('F') || 'balance not available'} #{summary.currency}"
+rescue Interrupt
+  warn "Stopped."
 ensure
   failed = account.disconnect_all # stops the cost
   warn "#{failed.size} connection(s) may still be open and cost money" unless failed.empty?
@@ -45,8 +53,11 @@ ensure
 end
 ```
 
-Ruby runs the `ensure` part also after Ctrl+C, a normal stop (SIGTERM) and a closed terminal (SIGHUP), so the connection is closed.
-A second Ctrl+C does not cut off `disconnect_all`. Nothing runs after a hard kill.
+Ruby runs the `ensure` part also after Ctrl+C, a normal stop (SIGTERM) and, on Linux and macOS, a closed terminal (SIGHUP).
+So the connection is closed. A second Ctrl+C does not cut off `disconnect_all`.
+
+> **Nothing runs after a hard kill, and on Windows also not when you close the window.** Windows then ends Ruby at once:
+> a position and the connection stay open, and the connection costs money. Stop with Ctrl+C.
 
 Keep passwords and keys out of your source files.
 
@@ -68,7 +79,7 @@ bundle exec ruby examples/quickstart.rb
 
 They let you choose a demo account, refuse live ones and always disconnect.
 **Ctrl+C in `trading.rb`:** before the buy, nothing is bought. After the buy, it tries once to close the position.
-If a position or a connection may be left open, it prints a `WARNING`. A closed output (`| head`) or terminal does not stop that. They read `MRPC_API_KEY` and
+If a position or a connection may be left open, it prints a `WARNING`. A closed output (`| head`) does not stop that. They read `MRPC_API_KEY` and
 `TRADELOCKER_EMAIL`, `TRADELOCKER_PASSWORD`, `TRADELOCKER_SERVER`.
 
 ## Three layers
@@ -92,6 +103,7 @@ If a position or a connection may be left open, it prints a `WARNING`. A closed 
 - Connecting again does not close the earlier connection. `connection_ids` lists the open ones, `disconnect_all` closes them.
 - **Stopping wins.** A `Timeout` during a trade gives `TradeOutcomeUnknown`. Ctrl+C, a signal and `exit` go on as they are, and their `trade_outcome` names the trade. See [docs/trading_safety.md](docs/trading_safety.md).
 - **Some accounts net positions:** an order changes an older position. `buy_market_and_wait` tells you (`origin`), and `filled` is what your order added.
+- Only a position the broker names for your order is yours. Without that id you get `candidates` and a `warning`, never a guess.
 - A slow loop gets the newest list and the newest price of each symbol, not old ones.
 - TradeLocker `history` normally returns only the current broker session. Check `coverage`.
 - Reads are retried up to twice when the service is briefly unavailable. Streams reconnect by themselves, also when the link dies silently.

@@ -20,7 +20,7 @@ module Fake
   class State
     attr_accessor :fail_reads, :fail_streams, :end_streams, :positions, :fail_all, :trade_failure, :trade_detail, :trade_delay, :trade_state, :command_state,
                   :command_missing, :connect_without_id, :symbols_of, :symbols_delay, :stream_failure, :silent_streams, :commands, :fail_commands,
-                  :position_after_trade, :connects, :disconnect_unknown, :disconnect_broken, :disconnects, :fail_quotes, :connect_failure, :token_account
+                  :position_after_trade, :connects, :disconnect_unknown, :disconnect_broken, :disconnects, :fail_quotes, :connect_failure, :token_account, :connect_delay, :really_open, :events, :no_position_id
     attr_reader :metadata, :requests, :started, :streams_ended
 
     def initialize
@@ -51,6 +51,9 @@ module Fake
       @disconnects = []
       @fail_quotes = 0
       @connect_failure = nil
+      @connect_delay = 0
+      @really_open = nil      # ids that are open, when a test wants to follow them
+      @events = Queue.new
       @started = Queue.new    # one entry per trade that arrived
       @streams_ended = Queue.new
       reset
@@ -92,7 +95,7 @@ module Fake
 
       self.positions += [position_after_trade] if operation == "OrderSend" && position_after_trade
       self.positions -= [position_after_trade] if operation == "PositionClose" && position_after_trade
-      PB::Command.new(client_request_id: request.client_request_id, operation: operation, state: trade_state, order_id: "o9", position_id: trade_state == :COMPLETED ? "p9" : "")
+      PB::Command.new(client_request_id: request.client_request_id, operation: operation, state: trade_state, order_id: "o9", position_id: trade_state == :COMPLETED && !no_position_id ? "p9" : "")
     end
   end
 
@@ -111,7 +114,11 @@ module Fake
     def connect(request, call)
       @state.connects << call.metadata["id"]
       @state.saw("Connect", request, call)
+      sleep(@state.connect_delay) if @state.connect_delay.positive?
       raise GRPC::BadStatus.new_status_exception(*@state.connect_failure) if @state.connect_failure
+
+      @state.events << "connected"
+      @state.really_open&.push(call.metadata["id"])
       raise GRPC::NotFound, "GRANT_NOT_FOUND: sign in again" if request.grant_id != "grant-1"
       return PB::ConnectionReply.new if @state.connect_without_id
 
@@ -131,6 +138,8 @@ module Fake
     def disconnect(request, call)
       @state.disconnects << call.metadata["id"]
       @state.saw("Disconnect", request, call)
+      @state.events << "disconnect"
+      raise GRPC::NotFound, "TERMINAL_INSTANCE_NOT_FOUND: Connection not found" if @state.really_open && @state.really_open.delete(call.metadata["id"]).nil?
       raise GRPC::NotFound, "TERMINAL_INSTANCE_NOT_FOUND: Connection not found" if @state.disconnect_unknown == true || @state.disconnect_unknown == call.metadata["id"]
       raise GRPC::Internal, "broken" if @state.disconnect_broken && @state.disconnect_broken == call.metadata["id"]
 
@@ -208,7 +217,7 @@ module Fake
       raise GRPC::BadStatus.new_status_exception(status, detail) if status
       raise GRPC::NotFound, "Command not found." if @state.take(:command_missing)
 
-      PB::Command.new(client_request_id: request.client_request_id, operation: request.operation, state: @state.commands.shift || @state.command_state, order_id: "o9", position_id: "p9")
+      PB::Command.new(client_request_id: request.client_request_id, operation: request.operation, state: @state.commands.shift || @state.command_state, order_id: "o9", position_id: @state.no_position_id ? "" : "p9")
     end
   end
 

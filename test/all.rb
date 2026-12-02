@@ -4,4 +4,5 @@
 require_relative "test_client"
 require_relative "test_rules"
 require_relative "test_rules3"
+require_relative "test_rules4"
 require_relative "test_wire"

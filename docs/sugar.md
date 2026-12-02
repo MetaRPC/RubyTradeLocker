@@ -27,8 +27,9 @@ end
 | `close(position_id, units)` | closes part of a position; without `units` it reads the size and closes all of it; `nil` is refused |
 | `close_all(symbol)` | closes positions one after another and returns one result per position |
 
-`buy_market_and_wait` returns a `MarketResult`: `command`, `position`, `position_id`, `origin`, `size`, `filled`, `candidates`, `checked`, `error` and `warning`.
-It finds the position by the id the broker named, else by comparing the positions before and after.
+`buy_market_and_wait` returns a `MarketResult`: `command`, `position`, `position_id`, `origin`, `size`, `filled`, `candidates`, `older`, `checked`, `error` and `warning`.
+Only the position the broker names for your order is yours. Without that id `position` is `nil`, and `candidates` lists the positions that are new or changed:
+another trade may have made them. `older` lists positions that were open before and are gone or smaller. `warning` says what to check.
 
 !!! warning "Accounts that net positions"
     On some accounts an order changes a position that was open before. Then `origin` is `:existed`, and `size` is the whole position.

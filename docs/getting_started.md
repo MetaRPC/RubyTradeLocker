@@ -10,6 +10,10 @@ gem "metarpc_tradelocker", git: "https://github.com/MetaRPC/RubyTradeLocker.git"
 gem "grpc", "~> 1.84.1" # on Windows: the last version that needs no C++ compiler
 ```
 
+```bash
+bundle install
+```
+
 ## API key
 
 Get a key at [mrpc.pro/my](https://mrpc.pro/my). Pass it to the constructor, or set the environment variable `MRPC_API_KEY`.
@@ -43,6 +47,7 @@ account.connect(chosen.account_id)
 
 `connect` fills `account.id`, the connection id. Every later call sends it. Keep it private.
 Pass your own GUID as `id:` to the constructor to use the same connection id on every run (one account per id).
+Upper case and a form without dashes are the same id. After a restart `disconnect_all` closes it as soon as any call or stream used it.
 
 Connecting again opens another connection and does not close the earlier one. `account.connection_ids` lists all of them.
 
@@ -75,8 +80,12 @@ end
 
 `disconnect_all` tries every connection at the same time, goes on after an error, and returns the ids that could not be closed.
 It also closes the current connection when you only took it over with `connect_by_token` or your own id.
-Ruby runs `ensure` also after Ctrl+C, a normal stop (SIGTERM) and a closed terminal (SIGHUP), but not after a hard kill.
-`disconnect` and `disconnect_all` take 10 seconds at most. A `Timeout`, `Thread#raise` or a second Ctrl+C does not cut them off.
+Ruby runs `ensure` also after Ctrl+C, a normal stop (SIGTERM) and, on Linux and macOS, a closed terminal (SIGHUP).
+It does not run after a hard kill. **On Windows it also does not run when you close the window**: stop with Ctrl+C.
+`disconnect` and `disconnect_all` take about 10 seconds at most (15 after an unclear `connect`). A `Timeout`, `Thread#raise` or a second Ctrl+C does not cut them off.
+
+A stop during `connect` ends only the waiting. The `connect` itself goes on in the background (`call_timeout` at most), and `disconnect` waits for it.
+After an unclear `connect`, "not found" counts as closed only when it stays like that for 5 seconds.
 
 `disconnect` closes the connection and stops its cost. Open positions and orders stay at the broker.
 `close` only closes the network channel and ends the streams. The connection goes on and costs money.

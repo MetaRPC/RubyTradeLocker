@@ -43,6 +43,7 @@ module MetaRPC
       READ_TRIES = 3
       REMEMBERED_TRADES = 2000
       DISCONNECT_LIMIT = 10
+      BELIEVE_MISSING_AFTER = 5
       ANSWER_LIMIT = 1_000_000
       LOCAL_HOSTS = %w[localhost 127.0.0.1 [::1]].freeze
       CODES = GRPC::Core::StatusCodes
@@ -59,7 +60,7 @@ module MetaRPC
         "grpc.keepalive_permit_without_calls" => 0,
         "grpc.http2.max_pings_without_data" => 0
       }.freeze
-      private_constant :GUID, :REQUEST_ID, :READ_TRIES, :REMEMBERED_TRADES, :DISCONNECT_LIMIT, :ANSWER_LIMIT, :LOCAL_HOSTS, :CODES, :CHANNEL_ARGS
+      private_constant :GUID, :REQUEST_ID, :READ_TRIES, :REMEMBERED_TRADES, :DISCONNECT_LIMIT, :BELIEVE_MISSING_AFTER, :ANSWER_LIMIT, :LOCAL_HOSTS, :CODES, :CHANNEL_ARGS
 
       Stubs = Struct.new(:auth, :connection, :account, :market, :trading, :history, :streams, :capabilities)
       private_constant :Stubs
@@ -71,6 +72,13 @@ module MetaRPC
         raise ArgumentError, "client_request_id must be 8 to 100 characters of A-Z a-z 0-9 _ -" unless text.match?(REQUEST_ID)
 
         text
+      end
+
+      # A connection id as the service spells it: lower case with dashes. Request ids are kept as they are.
+      def self.same_spelling(connection_id)
+        return connection_id unless connection_id.is_a?(String) && connection_id.match?(GUID)
+
+        connection_id.downcase.delete("-").sub(/\A(.{8})(.{4})(.{4})(.{4})/, '\1-\2-\3-\4-')
       end
 
       # A number of seconds in the given limits, or an ArgumentError.
@@ -133,6 +141,9 @@ module MetaRPC
         @list_eras = Hash.new(0)
         @account_of = {}
         @in_doubt = Hash.new(0)
+        @connecting = {}
+        @unclear = {}
+        @missing_since = {}
         @process = Process.pid
         @closed = false
       end
@@ -168,14 +179,14 @@ module MetaRPC
 
       # :resting (a limit or stop order) or :direct, when this object sent the trade on that connection, else nil.
       def sent_trade(operation, client_request_id, connection_id)
-        @mutex.synchronize { @trades.dig([operation, client_request_id], connection_id) }
+        @mutex.synchronize { @trades.dig([operation, client_request_id], self.class.same_spelling(connection_id)) }
       end
 
       # Used by the layers above: takes the connection for a whole operation. Every step then uses it, or fails when it is gone.
       def lease(connection_id = nil)
         return connection_id if connection_id.is_a?(Lease)
 
-        chosen = connection_id || @id
+        chosen = self.class.same_spelling(connection_id || @id)
         raise ArgumentError, "connection_id must be a text without spaces or line breaks" unless chosen.is_a?(String) && chosen.match?(/\A[\x21-\x7e]*\z/)
 
         @mutex.synchronize { Lease.new(chosen, @eras[chosen]) }
@@ -217,14 +228,21 @@ module MetaRPC
       #
       # The id of the new connection is chosen here (a trial gets its id from the service), so a lost answer is no problem:
       # call connect again with the same account, and the same connection is opened, not a second one.
+      #
+      # A stop (Timeout, Ctrl+C) ends only the waiting. The Connect itself goes on in the background, and disconnect and
+      # disconnect_all wait for it, so that it cannot open a connection behind their back.
       def connect(account_id, grant_id = nil, connection_id: nil)
         grant = grant_id.nil? ? @grant_id : grant_id
-        wanted = [grant, needed(account_id, "account_id")]
+        needed(account_id, "account_id")
+        wait_for_connects { |_, its_account| its_account == account_id }
         chosen = [guid(connection_id.to_s), @given_id, @mutex.synchronize { @unanswered[account_id] }.to_s, SecureRandom.uuid].find { |id| !id.empty? }
-        data = open_connection(wanted, chosen)
-        opened(data.id, chosen, account_id)
+        wait_for_connects { |its_id, _| its_id == chosen }
+        data, error = start_connect(grant, account_id, chosen).value
+        raise error if error
+
+        @mutex.synchronize { @unanswered.delete(account_id) }
         @grant_id = grant
-        @id = data.id
+        @id = self.class.same_spelling(data.id)
         data
       end
 
@@ -246,22 +264,28 @@ module MetaRPC
       end
 
       # Closes a connection (the current one when none is named), so it costs nothing any more. Open positions and orders stay at
-      # the broker. Not retried. It takes 10 seconds at most and is not stopped by a Timeout or Thread#raise meanwhile.
+      # the broker. It takes about 10 seconds at most and is not stopped by a Timeout or Thread#raise meanwhile. It first waits for a
+      # Connect of that id that is still on its way. After an unclear Connect, "not found" is believed only when it stays for 5 seconds.
       def disconnect(connection_id = nil)
         target = lease(connection_id).id
-        error = undisturbed([target]) { |id| send_disconnect(id) }[0]
+        error = undisturbed { send_disconnect(target) }
         raise error if error
 
         nil
       end
 
       # Closes every connection in connection_ids, and the current one, all at the same time. It goes on after an error. Returns the
-      # ids that could not be closed and may still cost money; an empty list means that all are closed. It takes 10 seconds at most.
+      # ids that could not be closed and may still cost money; an empty list means that all are closed.
+      #
+      # It takes about 10 seconds (15 after an unclear Connect), and first waits for a Connect that is still on its way (call_timeout at most).
       # A Timeout, Thread#raise or another Ctrl+C meanwhile does not cut it off; it goes on afterwards.
       def disconnect_all
-        ids = (connection_ids + [id]).uniq.reject(&:empty?)
-        errors = undisturbed(ids) { |connection_id| send_disconnect(connection_id) }
-        ids.zip(errors).reject { |_, error| error.nil? || (error.is_a?(ApiException) && error.code == "TERMINAL_INSTANCE_NOT_FOUND") }.map(&:first)
+        undisturbed do
+          wait_for_connects
+          ids = (connection_ids + [id]).uniq.reject(&:empty?)
+          errors = ids.map { |connection_id| Thread.new { send_disconnect(connection_id) } }.map(&:value)
+          ids.zip(errors).reject { |_, error| error.nil? || (error.is_a?(ApiException) && error.code == "TERMINAL_INSTANCE_NOT_FOUND") }.map(&:first)
+        end
       end
 
       # ---------------------------------------------------------------- reads
@@ -381,6 +405,21 @@ module MetaRPC
         connection_id.empty? ? { "apikey" => @api_key } : { "apikey" => @api_key, "id" => connection_id }
       end
 
+      # The id given to the constructor may be an open connection of an earlier run of the program. From the first call on it counts
+      # as open, until the service says that it is not or it was disconnected.
+      def used(connection_id)
+        return if connection_id.empty? || connection_id != @given_id
+
+        @mutex.synchronize { @open_ids << connection_id unless @open_ids.include?(connection_id) }
+      end
+
+      def gone(connection_id)
+        @mutex.synchronize do
+          still_unclear = @unclear[connection_id] || @connecting.any? { |_, (its_id, _)| its_id == connection_id }
+          @open_ids.delete(connection_id) if connection_id == @given_id && !still_unclear
+        end
+      end
+
       # Runs one gRPC operation on a thread of its own and waits for it. An exception thrown into the caller's thread
       # (Timeout, Thread#raise, Ctrl+C) then never interrupts gRPC in the middle of its work; it cancels the call instead.
       #
@@ -410,6 +449,7 @@ module MetaRPC
       def once(stub, method, request, connection, timeout = nil)
         connection = lease(connection)
         verify(connection)
+        used(connection.id) unless method == :disconnect
         reply, error = execute(stub, method, request, metadata(connection.id), Time.now + (timeout || @call_timeout))
         raise failed(error, connection.id), cause: error if error
 
@@ -420,6 +460,7 @@ module MetaRPC
         connection = lease(connection)
         deadline = Time.now + (timeout || @call_timeout)
         attempt = 1
+        used(connection.id)
         while true
           verify(connection)
           reply, error = execute(stub, method, request, metadata(connection.id), deadline)
@@ -450,6 +491,7 @@ module MetaRPC
                   else ApiException.new("INTERNAL", "the call failed: #{error.class}", CODES::INTERNAL)
                   end
         problem.connection_id = connection_id
+        gone(connection_id) if problem.code == "TERMINAL_INSTANCE_NOT_FOUND"
         problem
       end
 
@@ -462,6 +504,7 @@ module MetaRPC
         headers = metadata(connection.id)
         deadline = Time.now + @call_timeout
         verify(connection)
+        used(connection.id)
         remember(operation, request_id, connection.id, request.is_a?(PB::PlaceOrderRequest) && request.type != "market" ? :resting : :direct)
         # From here on the request may be on its way. Whatever goes wrong, it is never sent again.
         stopped = -> { TradeOutcomeUnknown.new(operation, request_id, CODES::CANCELLED, connection.id, by_caller: true) }
@@ -495,22 +538,48 @@ module MetaRPC
         command
       end
 
-      def open_connection(wanted, chosen)
-        grant, account_id = wanted
+      # Sends Connect on a thread of its own, which also notes the result. Gives the thread; its value is the answer, or nil and the error.
+      def start_connect(grant, account_id, chosen)
         was_known = may_be_open(account_id, chosen)
         doubted = doubt(chosen, account_id)
+        @mutex.synchronize do
+          worker = Thread.new do
+            [open_connection(grant, account_id, chosen, was_known, doubted), nil]
+          rescue Exception => e # rubocop:disable Lint/RescueException
+            [nil, e]
+          ensure
+            @mutex.synchronize { @connecting.delete(Thread.current) }
+          end
+          @connecting[worker] = [chosen, account_id]
+          worker
+        end
+      end
+
+      def open_connection(grant, account_id, chosen, was_known, doubted)
         begin
           reply = once(stubs.connection, :connect, PB::ConnectRequest.new(grant_id: grant, account_id: account_id), Lease.new(chosen, nil))
         rescue ApiException => e
           if ApiException.refusal?(e.cause)
             refused_connect(account_id, chosen, was_known, e)
             believe(chosen) if doubted
+          else
+            @mutex.synchronize { @unclear[chosen] = true }
           end
           raise
         end
-        return reply.data unless reply.data.nil? || reply.data.id.empty?
+        data = reply.data
+        if data.nil? || data.id.empty?
+          @mutex.synchronize { @unclear[chosen] = true }
+          raise ApiException.new("INTERNAL", "the service answered without a connection id", CODES::INTERNAL).tap { |e| e.connection_id = chosen }
+        end
+        opened(self.class.same_spelling(data.id), chosen, account_id)
+        data
+      end
 
-        raise ApiException.new("INTERNAL", "the service answered without a connection id", CODES::INTERNAL).tap { |e| e.connection_id = chosen }
+      # Waits for Connects that are still on their way: all of them, or those for which the block is true.
+      def wait_for_connects
+        threads = @mutex.synchronize { @connecting.select { |_, (its_id, its_account)| !block_given? || yield(its_id, its_account) }.keys }
+        threads.each { |thread| thread.join(@call_timeout + 2) }
       end
 
       # Returns whether the id was listed before this call.
@@ -533,9 +602,10 @@ module MetaRPC
 
       def opened(connection_id, chosen, account_id)
         @mutex.synchronize do
-          @unanswered.delete(account_id)
+          @unanswered[account_id] = connection_id # until the caller got it: a stopped caller opens the same connection next time
           @open_ids.delete(chosen)
           @open_ids << connection_id unless @open_ids.include?(connection_id)
+          [@unclear, @missing_since].each { |notes| notes.delete(chosen) }
           @list_eras[connection_id] += 1
           belongs_to(connection_id, account_id)
         end
@@ -581,6 +651,7 @@ module MetaRPC
         @mutex.synchronize do
           @open_ids.delete(connection_id)
           @unanswered.delete_if { |_, waiting| waiting == connection_id }
+          [@unclear, @missing_since].each { |notes| notes.delete(connection_id) }
           @list_eras[connection_id] += 1
           @eras[connection_id] += 1 if @in_doubt.delete(connection_id)
         end
@@ -588,29 +659,55 @@ module MetaRPC
 
       # Returns the error, or nil.
       def send_disconnect(connection_id)
+        wait_for_connects { |its_id, _| its_id == connection_id }
         once(stubs.connection, :disconnect, PB::Empty.new, Lease.new(connection_id, nil), [DISCONNECT_LIMIT, @call_timeout].min)
         closed(connection_id)
         nil
       rescue ApiException => e
-        closed(connection_id) if e.code == "TERMINAL_INSTANCE_NOT_FOUND"
+        if e.code != "TERMINAL_INSTANCE_NOT_FOUND"
+          @mutex.synchronize { @missing_since.delete(connection_id) }
+          return e
+        end
+        unless surely_missing?(connection_id)
+          sleep(0.5)
+          retry
+        end
+        closed(connection_id)
         e
       rescue StandardError => e
         e
       end
 
-      # Runs the block for every value on a thread of its own and waits for all of them. A stop that arrives meanwhile goes on afterwards.
-      def undisturbed(values)
-        threads = values.map { |value| Thread.new { yield value } }
+      # After an unclear Connect the service may open the connection a moment later, so "not found" must stay for a while.
+      def surely_missing?(connection_id)
+        @mutex.synchronize do
+          next true unless @unclear[connection_id]
+
+          now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          now - (@missing_since[connection_id] ||= now) >= BELIEVE_MISSING_AFTER
+        end
+      end
+
+      # Runs the block on a thread of its own and waits for it. A stop that arrives meanwhile goes on afterwards.
+      def undisturbed(&block)
+        thread = Thread.new do
+          [block.call, nil]
+        rescue StandardError => e
+          [nil, e]
+        end
         stop = nil
         Thread.handle_interrupt(Exception => :never) do
-          threads.each(&:join)
+          thread.join
         rescue Exception => e # rubocop:disable Lint/RescueException
           stop = e # a signal cannot be put off
           retry
         end
         raise stop if stop
 
-        threads.map(&:value)
+        value, error = thread.value
+        raise error if error
+
+        value
       end
 
       def subscribe(name, method, request, on_reconnect, connection_id, &block)
@@ -628,6 +725,7 @@ module MetaRPC
         callbacks = { start: started, finish: finished, check: check }
         stream = EventStream.new(name, @stream_silence, on_reconnect, callbacks) do
           verify(connection)
+          used(connection.id)
           stubs.streams.public_send(method, request, metadata: metadata(connection.id), return_op: true)
         end
         block ? stream.each(&block) : stream
@@ -648,7 +746,7 @@ module MetaRPC
       def guid(value)
         raise ArgumentError, "The connection id must be a GUID." unless value.empty? || value.match?(GUID)
 
-        value
+        self.class.same_spelling(value)
       end
 
       def parse_server(server)

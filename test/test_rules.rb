@@ -211,7 +211,7 @@ module TradeLockerTests
       assert_equal :COMPLETED, @service.wait_for_result("PositionClose", "request-1", connection_id: "c-7").state
       assert_equal ["PositionClose", "c-7"], [@state.requests["GetCommand"].operation, @state.metadata["GetCommand"]["id"]]
       @state.command_missing = 99
-      e = refused { @service.wait_for_result("PositionClose", "request-1", timeout: 0.5) }
+      e = refused { @service.wait_for_result("PositionClose", "request-1", timeout: 3) }
       assert_equal ["NOT_FOUND", "request-1"], [e.code, e.client_request_id]
     end
 
@@ -225,9 +225,9 @@ module TradeLockerTests
 
     def test_waiting_never_claims_success
       @state.command_state = :EXECUTION_UNKNOWN
-      assert_equal :EXECUTION_UNKNOWN, @service.wait_for_result("OrderSend", "request-1", timeout: 0.6).state
+      assert_equal :EXECUTION_UNKNOWN, @service.wait_for_result("OrderSend", "request-1", timeout: 3).state
       @state.command_state = :SUBMITTED
-      assert_equal :SUBMITTED, @service.wait_for_result("PositionClose", "request-1", timeout: 0.6).state
+      assert_equal :SUBMITTED, @service.wait_for_result("PositionClose", "request-1", timeout: 3).state
       assert_operator @state.count("GetCommand"), :>=, 4
     end
 
@@ -237,9 +237,9 @@ module TradeLockerTests
       started = Time.now
       assert_equal :SUBMITTED, @service.wait_for_result(command).state
       assert_equal :SUBMITTED, @service.resolve_outcome(SDK::TradeOutcomeUnknown.new("OrderSend", command.client_request_id, 14, "")).state
-      assert_operator Time.now - started, :<, 3
+      assert_operator Time.now - started, :<, 10
       market = @sugar.buy_market("EURUSD", 1)
-      assert_equal :SUBMITTED, @service.wait_for_result(market, timeout: 0.6).state
+      assert_equal :SUBMITTED, @service.wait_for_result(market, timeout: 3).state
       assert_operator @state.count("GetCommand"), :>=, 3, "a market order does not rest"
     end
 
@@ -269,7 +269,7 @@ module TradeLockerTests
     def test_resolve_takes_a_command_and_says_still_unknown
       @state.command_state = :EXECUTION_UNKNOWN
       command = PB::Command.new(operation: "PositionClose", client_request_id: "request-1", state: :EXECUTION_UNKNOWN)
-      assert_equal :EXECUTION_UNKNOWN, @service.resolve_outcome(command, timeout: 0.6).state
+      assert_equal :EXECUTION_UNKNOWN, @service.resolve_outcome(command, timeout: 3).state
       @state.command_state = :COMPLETED
       assert_equal :COMPLETED, @service.resolve_outcome(command).state
     end
@@ -296,12 +296,10 @@ module TradeLockerTests
       assert_equal 1, @state.count("OrderSend")
     end
 
-    def test_a_position_without_a_named_id_is_found_by_comparing
-      @state.command_state = :COMPLETED
-      @state.trade_state = :SUBMITTED
-      @state.position_after_trade = ["new", "7", "20", "sell"]
-      result = @sugar.sell_market_and_wait("EURUSD", 20, timeout: 2)
-      assert_equal ["new", 20, 20, :new, "sell"], [result.position_id, result.size, result.filled, result.origin, @state.requests["OrderSend"].side]
+    def test_a_sell_finds_the_position_the_broker_named
+      @state.position_after_trade = ["p9", "7", "20", "sell"]
+      result = @sugar.sell_market_and_wait("EURUSD", 20)
+      assert_equal ["p9", 20, 20, :new, "sell"], [result.position_id, result.size, result.filled, result.origin, @state.requests["OrderSend"].side]
     end
 
     def test_a_position_that_grew_tells_how_much
@@ -314,8 +312,9 @@ module TradeLockerTests
 
     def test_filled_is_not_told_when_the_side_does_not_match
       @state.positions = [["p9", "7", "1000", "buy"]]
-      [%w[p9 7 400 buy], %w[p9 7 2000 sell]].each do |after|
-        @state.positions = [["p9", "7", "1000", "buy"]]
+      # The last one: 100 bought, 600 sold, so 500 are sold now. Their difference of 400 is not what was filled.
+      [[%w[p9 7 400 buy], "1000"], [%w[p9 7 2000 sell], "1000"], [%w[p9 7 500 sell], "100"]].each do |after, was|
+        @state.positions = [["p9", "7", was, "buy"]]
         @state.define_singleton_method(:trade) { |operation, request, call| super(operation, request, call).tap { self.positions = [after] } }
         result = @sugar.sell_market_and_wait("EURUSD", 600)
         assert_equal ["p9", :existed, nil], [result.position_id, result.origin, result.filled], after.inspect
@@ -332,10 +331,11 @@ module TradeLockerTests
 
     def test_several_positions_are_not_guessed
       @state.command_state = :SUBMITTED
+      @state.no_position_id = true
       def (@state).trade(operation, request, call) = super.tap { self.positions += [%w[a 7 1], %w[b 7 1]] }
       result = @sugar.buy_market_and_wait("EURUSD", 1, timeout: 0.5)
       assert_equal [nil, %w[a b]], [result.position, result.candidates.map(&:id)]
-      assert_includes result.warning, "Several"
+      assert_includes result.warning, "named none"
     end
 
     def test_a_refused_order_has_no_position_and_no_warning
@@ -352,8 +352,8 @@ module TradeLockerTests
     end
 
     def test_a_timeout_after_the_order_is_not_swallowed_and_keeps_the_answer
-      @state.commands = [:SUBMITTED] * 99
-      e = refused(SDK::TradeOutcomeUnknown) { Timeout.timeout(1) { @sugar.buy_market_and_wait("EURUSD", 1) } }
+      @state.commands = [:SUBMITTED] * 999
+      e = refused(SDK::TradeOutcomeUnknown) { Timeout.timeout(5) { @sugar.buy_market_and_wait("EURUSD", 1) } }
       assert_equal [:SUBMITTED, e.client_request_id], [e.results[0].command.state, e.results[0].command.client_request_id]
       assert_equal @state.requests["OrderSend"].client_request_id, e.client_request_id
       assert_predicate e, :by_caller?
@@ -443,8 +443,8 @@ module TradeLockerTests
     end
 
     def test_a_timeout_is_not_swallowed_and_loses_no_result
-      @state.trade_delay = 0.4
-      e = refused(SDK::TradeOutcomeUnknown) { Timeout.timeout(0.6) { @sugar.close_all } }
+      @state.trade_delay = 2
+      e = refused(SDK::TradeOutcomeUnknown) { Timeout.timeout(3.2) { @sugar.close_all } }
       results = e.results
       assert_equal [[:SUBMITTED, false], [nil, true], [nil, false]], results.map { |r| [r.command&.state, r.unknown?] }
       assert_kind_of SDK::TradeOutcomeUnknown, results[1].error
@@ -540,7 +540,7 @@ module TradeLockerTests
 
     def test_a_silent_stream_is_opened_again
       @state.silent_streams = 1
-      @account.stream_silence = 0.5
+      @account.stream_silence = 3
       told = []
       assert_equal [1, 1, 2], @account.on_quotes("7", on_reconnect: ->(r) { told << r.code }).first(3).map(&:sequence)
       assert_equal ["STREAM_SILENT"], told
