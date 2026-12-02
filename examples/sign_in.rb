@@ -9,7 +9,7 @@
 #   TRADELOCKER_PASSWORD
 #   TRADELOCKER_SERVER        the broker server name
 #   TRADELOCKER_ACCOUNT_NUMBER    the demo account to use; without it you are asked
-require_relative "../lib/metarpc_tradelocker" unless defined?(MetaRPC::TradeLocker)
+require_relative "../lib/metarpc_tradelocker" unless defined?(MetaRPC::TradeLocker::TradeLockerAccount) # Bundler alone loads only the version
 
 module SignIn
   # Like puts, but a closed output (| head, a closed terminal) does not stop the clean-up.
