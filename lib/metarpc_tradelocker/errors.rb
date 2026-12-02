@@ -125,7 +125,8 @@ module MetaRPC
     # A thread that is being killed is left alone.
     module Watched
       # outcome makes the TradeOutcomeUnknown, or gives nil when no trade was sent yet.
-      def self.run(outcome)
+      # foreign tells whether the caller's own block is running: its ordinary errors and its break are not ours.
+      def self.run(outcome, foreign = -> { false })
         done = false
         value = yield
         done = true
@@ -135,10 +136,10 @@ module MetaRPC
         raise
       rescue Exception => e # rubocop:disable Lint/RescueException
         done = true
-        tell(outcome.call, e)
+        tell(outcome.call, e) unless foreign.call && e.is_a?(StandardError)
         raise
       ensure
-        tell(outcome.call, nil) unless done || Thread.current.status == "aborting"
+        tell(outcome.call, nil) unless done || foreign.call || Thread.current.status == "aborting"
       end
 
       # A stop of the program or the thread, not an ordinary error and not Timeout.timeout.

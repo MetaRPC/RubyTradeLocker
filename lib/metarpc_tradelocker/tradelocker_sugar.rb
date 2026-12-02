@@ -23,6 +23,14 @@ module MetaRPC
     CloseResult = Struct.new(:position_id, :client_request_id, :attempted, :command, :error) do
       include PortableResult
 
+      # The close was sent and has a final answer.
+      def final?
+        return false unless attempted
+        return %i[COMPLETED REJECTED EXPIRED_BEFORE_DISPATCH].include?(command.state) if command
+
+        error.is_a?(ApiException) && !error.is_a?(TradeOutcomeUnknown)
+      end
+
       # Nobody knows yet whether the position was closed.
       def unknown? = error.is_a?(TradeOutcomeUnknown) || command&.state == :EXECUTION_UNKNOWN
     end
@@ -164,8 +172,8 @@ module MetaRPC
         positions = service.positions(symbol, connection_id: used)
         results = positions.map { |position| CloseResult.new(position.id, nil, false, nil, nil) }
         stopped = own_code = false
-        outcome = -> { own_code ? nil : stopped_close(results, used) }
-        Watched.run(outcome) do
+        outcome = -> { stopped_close(results, used) unless own_code && results.select(&:attempted).all?(&:final?) }
+        Watched.run(outcome, -> { own_code }) do
           results.zip(positions) do |result, position|
             close_one(result, position, used) unless stopped
             stopped ||= result.unknown?
@@ -211,10 +219,11 @@ module MetaRPC
       end
 
       def stopped_close(results, used)
-        last = results.reverse.find(&:attempted)
-        return nil if last.nil?
+        sent = results.select(&:attempted)
+        return nil if sent.empty?
 
-        TradeOutcomeUnknown.new("PositionClose", last.client_request_id, GRPC::Core::StatusCodes::CANCELLED, used.id, by_caller: true)
+        unclear = sent.reverse.find { |result| !result.final? } || sent.last
+        TradeOutcomeUnknown.new("PositionClose", unclear.client_request_id, GRPC::Core::StatusCodes::CANCELLED, used.id, by_caller: true)
                            .tap { |lost| lost.results = results }
       end
 

@@ -62,6 +62,8 @@ You get `TradeOutcomeUnknown`:
 * when that happens in `close_all` or `buy_market_and_wait` after a trade was sent. `lost.results` holds what they knew
 * when you close the account object while such a helper is running
 
+`close_all` names the close that has no final answer. All results so far are in `lost.results`.
+
 ## Stopping a program
 
 Ctrl+C, a signal, `exit` and other stops are never turned into an ordinary result. They go on as they are,

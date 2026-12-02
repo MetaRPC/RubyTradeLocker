@@ -349,6 +349,220 @@ module TradeLockerTests
     end
   end
 
+  # A stop after an unclear answer is "unknown", never just "stopped". No timers: every stop comes at an exact point.
+  class StopRuleTest < FakeServiceTest
+    FINAL_STATES = %i[COMPLETED REJECTED EXPIRED_BEFORE_DISPATCH].freeze
+    UNCLEAR_STATES = %i[ACCEPTED DISPATCHING SUBMITTED EXECUTION_UNKNOWN].freeze
+
+    def setup
+      super
+      @state.positions = [%w[p1 7 1], %w[p2 7 2], %w[p3 7 3]]
+      @answers = {}
+    end
+
+    # Every way a program can be stopped: Ctrl+C, exit, an error from another thread, and both kinds of Timeout.
+    def self.stops
+      list = { interrupt: -> { raise Interrupt }, exit: -> { raise SystemExit }, error: -> { raise IOError }, throw: -> { throw :out } }
+      list[:timeout] = -> { raise Timeout::ExitException.new("stop") } if defined?(Timeout::ExitException)
+      list
+    end
+
+    # What the service answers for each position: a state, or [status, text].
+    def answer(answers)
+      @state.define_singleton_method(:trade) do |operation, request, call|
+        kind = answers[request.respond_to?(:position_id) ? request.position_id : operation]
+        if kind.is_a?(Array)
+          arrived(operation, request, call)
+          raise GRPC::BadStatus.new_status_exception(*kind)
+        end
+        super(operation, request, call).tap { |command| command.state = kind if kind }
+      end
+    end
+
+    # Runs the block and gives what came out of it: the error, or :thrown.
+    def outcome
+      catch(:out) { return yield }
+      :thrown
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      e
+    end
+
+    # The TradeOutcomeUnknown of a stop, in the error itself or attached to a stop that goes on.
+    def unknown(error)
+      lost = error.is_a?(SDK::StoppedTrade) ? error.trade_outcome : error
+      assert_instance_of SDK::TradeOutcomeUnknown, lost
+      lost
+    end
+
+    # Stops just before the close of the given position is prepared.
+    def stop_before(position_id, leave, sugar: SDK::TradeLockerSugar.new(@service))
+      sugar.define_singleton_method(:close_one) do |result, *rest|
+        leave.call if result.position_id == position_id
+        super(result, *rest)
+      end
+      sugar.singleton_class.send(:private, :close_one)
+      sugar
+    end
+
+    stops.each do |kind, leave|
+      define_method("test_#{kind}_before_the_first_close_is_a_plain_stop") do
+        error = outcome { stop_before("p1", leave).close_all }
+        refute_kind_of SDK::StoppedTrade, error
+        refute_kind_of SDK::TradeOutcomeUnknown, error
+        assert_equal 0, @state.count("PositionClose")
+      end
+
+      (UNCLEAR_STATES + [[14, ""], [4, ""]]).each do |first|
+        define_method("test_#{kind}_between_two_closes_after_#{Array(first).join('_')}_is_unknown") do
+          answer("p1" => first)
+          # After a lost answer close_all sends nothing more, so the stop is put after the first close itself.
+          sugar = SDK::TradeLockerSugar.new(@service)
+          sugar.define_singleton_method(:close_one) { |result, *rest| super(result, *rest).tap { leave.call if result.position_id == "p1" } }
+          sugar.singleton_class.send(:private, :close_one)
+          lost = unknown(outcome { sugar.close_all })
+          assert_equal [@state.requests["PositionClose"].client_request_id, "PositionClose", 3], [lost.client_request_id, lost.operation, lost.results.size]
+          assert_equal [true, false, false], lost.results.map(&:attempted)
+          assert_equal 1, @state.count("PositionClose")
+        end
+      end
+
+      (UNCLEAR_STATES - [:EXECUTION_UNKNOWN]).each do |first| # nothing is sent after that one
+        define_method("test_#{kind}_names_the_unclear_close_and_not_a_later_final_one_#{first}") do
+          answer("p1" => first, "p2" => :COMPLETED)
+          lost = unknown(outcome { stop_before("p3", leave).close_all })
+          first_id = lost.results[0].client_request_id
+          assert_equal [first_id, %i[p1 p2], [first, :COMPLETED]], [lost.client_request_id, lost.results.select(&:attempted).map { |r| r.position_id.to_sym }, lost.results.first(2).map { |r| r.command.state }]
+          assert_equal 2, @state.count("PositionClose")
+        end
+      end
+
+      define_method("test_#{kind}_after_the_last_close_is_unknown_when_one_is_unclear") do
+        answer("p1" => :SUBMITTED, "p2" => :COMPLETED, "p3" => :REJECTED)
+        sugar = SDK::TradeLockerSugar.new(@service)
+        sugar.define_singleton_method(:close_one) { |result, *rest| super(result, *rest).tap { leave.call if result.position_id == "p3" } }
+        sugar.singleton_class.send(:private, :close_one)
+        lost = unknown(outcome { sugar.close_all })
+        assert_equal lost.results[0].client_request_id, lost.client_request_id
+        assert_equal %i[SUBMITTED COMPLETED REJECTED], lost.results.map { |r| r.command.state }
+      end
+
+      define_method("test_#{kind}_before_a_close_leaves_is_unknown") do
+        account = @account
+        account.define_singleton_method(:execute) { |*| leave.call }
+        account.singleton_class.send(:private, :execute)
+        service = @service
+        positions = @state.positions.map { |id, symbol, quantity| PB::Position.new(id: id, symbol_id: symbol, quantity: SDK.dec(quantity.to_i)) }
+        service.define_singleton_method(:positions) { |*, **| positions }
+        lost = unknown(outcome { SDK::TradeLockerSugar.new(service).close_all })
+        assert_equal [true, false, false], lost.results.map(&:attempted)
+        assert_equal lost.results[0].client_request_id, lost.client_request_id
+      end
+
+      # The answer was received, and the stop comes before it is handed on.
+      define_method("test_#{kind}_while_the_answer_is_on_its_way_is_unknown") do
+        @account.define_singleton_method(:came_from) { |command, id| command.operation == "PositionClose" ? leave.call : super(command, id) }
+        @account.singleton_class.send(:private, :came_from)
+        lost = unknown(outcome { @sugar.close_all })
+        assert_equal @state.requests["PositionClose"].client_request_id, lost.client_request_id
+        assert_equal 1, @state.count("PositionClose")
+      end
+
+      # The same points for the market order helper.
+      define_method("test_#{kind}_before_the_market_order_is_a_plain_stop") do
+        @service.define_singleton_method(:order) { |*, **| leave.call }
+        error = outcome { @sugar.buy_market_and_wait("EURUSD", 1) }
+        refute_kind_of SDK::StoppedTrade, error
+        refute_kind_of SDK::TradeOutcomeUnknown, error
+      end
+
+      (UNCLEAR_STATES + FINAL_STATES).each do |state|
+        define_method("test_#{kind}_after_a_market_order_answered_#{state}_keeps_its_request_id") do
+          answer("OrderSend" => state)
+          @service.define_singleton_method(:wait_for_result) { |*, **| leave.call }
+          lost = unknown(outcome { @sugar.buy_market_and_wait("EURUSD", 1) })
+          assert_equal [@state.requests["OrderSend"].client_request_id, "OrderSend", state], [lost.client_request_id, lost.operation, lost.results[0].command.state]
+        end
+      end
+
+      define_method("test_#{kind}_while_the_position_is_looked_for_keeps_the_request_id") do
+        answer("OrderSend" => :COMPLETED)
+        @sugar.define_singleton_method(:find_position) { |*| leave.call }
+        @sugar.singleton_class.send(:private, :find_position)
+        lost = unknown(outcome { @sugar.buy_market_and_wait("EURUSD", 1) })
+        assert_equal [@state.requests["OrderSend"].client_request_id, :COMPLETED], [lost.client_request_id, lost.results[0].command.state]
+      end
+    end
+
+    # At the server: the service has the close and has not answered.
+    { interrupt: Interrupt, error: IOError }.each do |kind, error_class|
+      define_method("test_#{kind}_during_a_close_at_the_server_is_unknown") do
+        answer("p1" => :SUBMITTED)
+        arrived = Queue.new
+        release = Queue.new
+        @state.define_singleton_method(:trade) do |operation, request, call|
+          if request.position_id == "p2"
+            arrived << request.client_request_id
+            release.pop
+          end
+          super(operation, request, call)
+        end
+        thread = background { outcome { @sugar.close_all } }
+        id = arrived.pop(timeout: 60)
+        thread.raise(error_class)
+        lost = unknown(thread.value)
+        release << true
+        assert_equal id, lost.client_request_id
+        assert_equal [true, true, false], lost.results.map(&:attempted)
+      end
+    end
+
+    # In the caller's own block: an outside stop keeps the unclear close, the block's own errors and break stay as they are.
+    def test_an_outside_stop_inside_the_callers_block_is_unknown_too
+      answer("p1" => :SUBMITTED)
+      %i[interrupt exit timeout].each do |kind|
+        leave = self.class.stops[kind] or next
+        lost = unknown(outcome { @sugar.close_all { leave.call } })
+        assert_equal @state.requests["PositionClose"].client_request_id, lost.client_request_id
+        assert_equal [true, false, false], lost.results.map(&:attempted)
+      end
+      assert_instance_of ZeroDivisionError, outcome { @sugar.close_all { 1 / 0 } }
+      assert_equal :left, @sugar.close_all { break :left }
+      answer("p1" => :COMPLETED)
+      refute_kind_of SDK::StoppedTrade, outcome { @sugar.close_all { raise Interrupt } }
+    end
+
+    def test_a_closed_account_before_anything_was_sent_is_the_plain_error
+      @account.close
+      assert_instance_of SDK::ClosedError, outcome { @sugar.close_all }
+      assert_instance_of SDK::ClosedError, outcome { @sugar.buy_market_and_wait("EURUSD", 1) }
+    end
+
+    def test_an_account_closed_before_the_first_close_is_the_plain_error
+      account = @account
+      error = outcome { stop_before("p1", -> { account.close }).close_all }
+      assert_instance_of SDK::ClosedError, error
+      assert_equal 0, @state.count("PositionClose")
+    end
+
+    (UNCLEAR_STATES - [:EXECUTION_UNKNOWN]).each do |state|
+      define_method("test_an_account_closed_between_closes_after_#{state}_is_unknown") do
+        answer("p1" => state)
+        account = @account
+        lost = unknown(outcome { stop_before("p2", -> { account.close }).close_all })
+        assert_equal [lost.results[0].client_request_id, SDK::ClosedError], [lost.client_request_id, lost.cause.class]
+        assert_equal [true, false, false], lost.results.map(&:attempted)
+      end
+    end
+
+    def test_final_is_told_per_answer
+      FINAL_STATES.each { |state| assert_predicate SDK::CloseResult.new("p", "r", true, PB::Command.new(state: state), nil), :final? }
+      UNCLEAR_STATES.each { |state| refute_predicate SDK::CloseResult.new("p", "r", true, PB::Command.new(state: state), nil), :final? }
+      refusal = SDK::ApiException.new("API_KEY_READ_ONLY", "x", 7)
+      lost = SDK::TradeOutcomeUnknown.new("PositionClose", "r", 14)
+      assert_equal [true, false, false, false], [[true, refusal], [true, lost], [true, nil], [false, refusal]].map { |sent, error| SDK::CloseResult.new("p", "r", sent, nil, error).final? }
+    end
+  end
+
   class DumpTest < FakeServiceTest
     def dumps(object)
       log = StringIO.new
