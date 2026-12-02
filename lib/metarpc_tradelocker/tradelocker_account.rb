@@ -354,17 +354,24 @@ module MetaRPC
         deadline = Time.now + @call_timeout
         remember(request_id, SentTrade.new(operation, used, request.is_a?(PB::PlaceOrderRequest) && request.type != "market"))
         # From here on the request may be on its way. Whatever goes wrong, it is never sent again.
+        settled = false
         begin
-          execute(stub, method, copy, headers, deadline)
+          reply = execute(stub, method, copy, headers, deadline)
+          settled = true
+          reply
         rescue GRPC::BadStatus => e
+          settled = true
           raise TradeOutcomeUnknown.new(operation, request_id, e.code, used) unless ApiException.refusal?(e)
 
           raise failed(e, used).tap { |refused| refused.client_request_id = request_id }
         rescue ApiException => e
+          settled = true
           raise TradeOutcomeUnknown.new(operation, request_id, e.status_code, used)
-        rescue Exception # rubocop:disable Lint/RescueException
+        ensure
           # Timeout, Thread#raise or Ctrl+C. Not passed on as it is: the caller would lose the request id of a trade that may have happened.
-          raise TradeOutcomeUnknown.new(operation, request_id, CODES::CANCELLED, used)
+          unless settled || Interrupted.killed?
+            raise TradeOutcomeUnknown.new(operation, request_id, CODES::CANCELLED, used), cause: Interrupted.error
+          end
         end
       end
 

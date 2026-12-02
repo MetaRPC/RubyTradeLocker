@@ -288,6 +288,36 @@ module TradeLockerTests
       end
     end
 
+    def test_a_throw_out_of_a_trade_keeps_its_request_id
+      @state.trade_delay = 1
+      key = Object.new
+      # What Timeout.timeout of Ruby 3.2 does: an exception object that throws when it is raised in the thread.
+      thrower = Class.new(StandardError) do
+        define_method(:exception) { |*| Thread.current[:may_throw] ? throw(key) : self }
+      end.new
+      thread = background do
+        Thread.current[:may_throw] = true
+        catch(key) { TRADES["OrderSend"].call(@account) }
+        :lost
+      end
+      @state.started.pop(timeout: 5)
+      thread.raise(thrower)
+      e = refused(SDK::TradeOutcomeUnknown) { thread.value }
+      assert_equal @state.requests["OrderSend"].client_request_id, e.client_request_id
+      assert_equal 1, @state.count("OrderSend")
+      refute_nil e.cause
+    end
+
+    def test_a_killed_thread_stays_killed
+      @state.trade_delay = 1
+      thread = background { TRADES["OrderSend"].call(@account) }
+      @state.started.pop(timeout: 5)
+      thread.kill
+      assert thread.join(5)
+      assert_nil thread.value
+      assert_equal 1, @state.count("OrderSend")
+    end
+
     # Ctrl+C, Thread#raise and any other exception thrown into the thread while the trade is on its way.
     [Interrupt, IOError, StandardError, Class.new(Exception)].each_with_index do |kind, i|
       define_method("test_a_trade_interrupted_by_an_exception_keeps_its_request_id_#{i}") do

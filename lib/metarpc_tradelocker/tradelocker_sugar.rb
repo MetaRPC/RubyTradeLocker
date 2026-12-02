@@ -128,12 +128,22 @@ module MetaRPC
       # attempted = false. Check the state of every command: COMPLETED means "processing finished", so read the positions again.
       def close_all(symbol = nil)
         used = service.account.id
-        stopped = false
-        service.positions(symbol, connection_id: used).map do |position|
-          result = stopped ? CloseResult.new(position.id, nil, false, nil, nil) : close_one(position, used)
-          stopped ||= result.unknown? || !(result.error.nil? || result.error.is_a?(ApiException))
-          yield result if block_given?
-          result
+        positions = service.positions(symbol, connection_id: used)
+        results = positions.map { |position| CloseResult.new(position.id, nil, false, nil, nil) }
+        stopped = finished = own_code = false
+        begin
+          results.zip(positions) do |result, position|
+            close_one(result, position, used) unless stopped
+            stopped ||= result.unknown? || !(result.error.nil? || result.error.is_a?(ApiException))
+            own_code = true
+            yield result if block_given?
+            own_code = false
+          end
+          finished = true
+          results
+        ensure
+          # A timeout or Ctrl+C between two closes: the results so far are returned, not lost. The caller's own block is left alone.
+          return results unless finished || own_code || Interrupted.killed? # rubocop:disable Lint/EnsureReturn
         end
       end
 
@@ -145,13 +155,25 @@ module MetaRPC
         symbol_id = service.symbol(symbol, connection_id: used).id
         result = MarketResult.new(nil, nil, nil, [], false, nil)
         result.command = service.order(symbol, side, "market", units, client_request_id: client_request_id, connection_id: used)
+        wait_and_find(result, before, symbol_id, side, used, timeout)
+      end
+
+      # The order was answered. From here on the result is always returned, so its request id is not lost.
+      def wait_and_find(result, before, symbol_id, side, connection_id, timeout)
+        finished = false
         begin
-          result.command = service.wait_for_result(result.command, timeout: timeout, connection_id: used)
+          result.command = service.wait_for_result(result.command, timeout: timeout, connection_id: connection_id)
         rescue ApiException => e
           result.error = e
         end
-        find_position(result, before, symbol_id, side, used)
+        find_position(result, before, symbol_id, side, connection_id)
+        finished = true
         result
+      ensure
+        unless finished || Interrupted.killed?
+          result.error = Interrupted.error
+          return result # rubocop:disable Lint/EnsureReturn
+        end
       end
 
       # The position list may come a moment after the command.
@@ -184,27 +206,25 @@ module MetaRPC
         result.size_before = TradeLocker.to_decimal(PB::DecimalValue.new(value: before[result.position.id])) if result.position && before[result.position.id]
       end
 
-      def close_one(position, connection_id)
-        result = CloseResult.new(position.id, service.account.class.request_id, false, nil, nil)
-        begin
-          Thread.handle_interrupt(Exception => :on_blocking) do
-            quantity = whole(position)
-            result.command = send_close(position.id, quantity, result.client_request_id, connection_id)
-          end
-        rescue ApiException => e
-          result.error = e
-        rescue Exception => e # rubocop:disable Lint/RescueException
-          # An interrupt is kept in the result as well, so the results so far are not lost.
-          result.error = interrupted(result, connection_id, e)
-        end
+      def close_one(result, position, connection_id)
+        finished = false
+        result.client_request_id = service.account.class.request_id
+        result.command = send_close(position.id, whole(position), result.client_request_id, connection_id)
+        finished = true
+      rescue ApiException => e
+        finished = true
+        result.error = e
+      ensure
         result.attempted = !service.account.sent_trade(result.client_request_id).nil?
-        result
+        result.error ||= unfinished(result, connection_id) unless finished || result.command || Interrupted.killed?
       end
 
-      def interrupted(result, connection_id, error)
-        return error if service.account.sent_trade(result.client_request_id).nil? || result.command
+      # A timeout or Ctrl+C just before or after the call itself.
+      def unfinished(result, connection_id)
+        cause = Interrupted.error
+        return cause unless result.attempted
 
-        raise TradeOutcomeUnknown.new("PositionClose", result.client_request_id, GRPC::Core::StatusCodes::CANCELLED, connection_id), cause: error
+        raise TradeOutcomeUnknown.new("PositionClose", result.client_request_id, GRPC::Core::StatusCodes::CANCELLED, connection_id), cause: cause
       rescue TradeOutcomeUnknown => e
         e
       end

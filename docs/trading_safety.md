@@ -59,6 +59,7 @@ You get `TradeOutcomeUnknown`:
 * when a broken link or a proxy answered instead of the service, whatever the status is
 * when `Timeout.timeout`, `Thread#raise` or Ctrl+C interrupts the call while the order is on its way,
   so you see it instead of `Timeout::Error` or `Interrupt`. Only `Thread#kill` ends the thread without an error.
+  `close_all` and `buy_market_and_wait` return what they know so far instead.
 
 Set `client_request_id` yourself when you want to look a trade up in every case.
 

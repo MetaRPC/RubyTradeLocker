@@ -64,6 +64,20 @@ module MetaRPC
       end
     end
 
+    # Tells whether a method is being left against its will: by an exception or a throw from outside.
+    #
+    # Timeout.timeout of Ruby 3.2 leaves with a throw, which no rescue sees, so such places use ensure. A thread that is being
+    # killed is left alone.
+    module Interrupted
+      def self.killed? = Thread.current.status == "aborting"
+
+      # An error for a throw, which has none of its own.
+      def self.error(cause = $!) # rubocop:disable Style/SpecialGlobalVars
+        cause || ApiException.new("CANCELLED", "the caller ended the call before it was answered", GRPC::Core::StatusCodes::CANCELLED)
+      end
+    end
+    private_constant :Interrupted
+
     # A trading call lost its answer. The trade may or may not have happened. It was NOT sent again.
     #
     # TradeLockerService#resolve_outcome asks what became of it. Check the open positions before doing anything else.

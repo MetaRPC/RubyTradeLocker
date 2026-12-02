@@ -325,6 +325,15 @@ module TradeLockerTests
       assert_includes result.warning, "could not be read"
     end
 
+    def test_a_timeout_after_the_order_keeps_the_answer
+      @state.commands = [:SUBMITTED] * 99
+      result = Timeout.timeout(1) { @sugar.buy_market_and_wait("EURUSD", 1) }
+      assert_equal [:SUBMITTED, @state.requests["OrderSend"].client_request_id, nil], [result.command.state, result.command.client_request_id, result.position]
+      refute_nil result.error
+      refute_nil result.warning
+      assert_equal 1, @state.count("OrderSend")
+    end
+
     def test_a_lost_order_keeps_its_request_id
       @state.trade_failure = CODES::UNAVAILABLE
       e = refused(SDK::TradeOutcomeUnknown) { @sugar.buy_market_and_wait("EURUSD", 1, client_request_id: "my-request-1") }
@@ -379,6 +388,29 @@ module TradeLockerTests
       results = Timeout.timeout(0.6) { @sugar.close_all }
       assert_equal [[:SUBMITTED, false], [nil, true], [nil, false]], results.map { |r| [r.command&.state, r.unknown?] }
       assert_kind_of SDK::TradeOutcomeUnknown, results[1].error
+      assert_equal @state.requests["PositionClose"].client_request_id, results[1].error.client_request_id
+      assert_equal 2, @state.count("PositionClose")
+    end
+
+    def test_an_interrupt_between_two_closes_loses_no_result
+      [->(_) { raise Class.new(Exception) }, ->(_) { throw :out }].each do |leave|
+        @state.reset
+        sugar = SDK::TradeLockerSugar.new(@service)
+        sugar.define_singleton_method(:close_one) do |result, *rest|
+          leave.call(nil) if result.position_id == "p2"
+          super(result, *rest)
+        end
+        sugar.singleton_class.send(:private, :close_one)
+        results = catch(:out) { sugar.close_all }
+        assert_equal [:SUBMITTED, nil, nil], results.map { |r| r.command&.state }
+        assert_equal [true, false, false], results.map(&:attempted)
+        assert_equal 1, @state.count("PositionClose")
+      end
+    end
+
+    def test_the_callers_own_block_may_leave_as_it_likes
+      assert_equal :left, @sugar.close_all { break :left }
+      assert_raises(ZeroDivisionError) { @sugar.close_all { 1 / 0 } }
       assert_equal 2, @state.count("PositionClose")
     end
   end
